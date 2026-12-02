@@ -16,7 +16,7 @@
 		"@playwright/test": "^1.65.1",
 		"@types/node": "^26.6.11",
 		"asana-phrase": "^0.0.8",
-		"eslint": "^8.51.0",
+		"eslint": "^10.16.0",
 		"eslint-plugin-deprecation": "^3.0.0",
 		"eslint-plugin-playwright": "^2.12.2",
 		"typescript": "^5.2.2"
