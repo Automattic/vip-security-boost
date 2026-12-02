@@ -1546,7 +1546,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	 * @preserveGlobalState disabled
 	 */
 	public function test_app_password_auth_blocks_inactive_user_whose_elevated_capability_is_only_filter_granted() {
-		$user_id = $this->factory->user->create([
+		$user_id   = $this->factory->user->create([
 			'role'            => 'subscriber',
 			'user_registered' => gmdate( 'Y-m-d H:i:s', strtotime( '-100 days' ) ),
 		]);
