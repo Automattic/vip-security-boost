@@ -1550,7 +1550,8 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			'role'            => 'subscriber',
 			'user_registered' => gmdate( 'Y-m-d H:i:s', strtotime( '-100 days' ) ),
 		]);
-		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-91 days' ) );
+		$last_seen = strtotime( '-91 days' );
+		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, $last_seen );
 		delete_user_meta( $user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
 		$user = new WP_User( $user_id );
 
@@ -1590,7 +1591,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		$this->assertSame( $user_id, $resolved->ID, 'The grant is invisible during resolution, so the user authenticates' );
 		$this->assertSame( $created[1]['uuid'], rest_get_authenticated_app_password() );
-		$this->assertSame( strtotime( '-91 days' ), (int) get_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, true ), 'Authenticating must not record activity for a blocked user' );
+		$this->assertSame( $last_seen, (int) get_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, true ), 'Authenticating must not record activity for a blocked user' );
 
 		$error = apply_filters( 'rest_authentication_errors', null );
 		$this->assertInstanceOf( 'WP_Error', $error );
