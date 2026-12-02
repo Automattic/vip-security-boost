@@ -18,7 +18,7 @@
 		"asana-phrase": "^0.0.8",
 		"eslint": "^8.51.0",
 		"eslint-plugin-deprecation": "^3.0.0",
-		"eslint-plugin-playwright": "^2.10.4",
+		"eslint-plugin-playwright": "^2.12.2",
 		"typescript": "^5.2.2"
 	}
 }
