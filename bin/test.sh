@@ -74,7 +74,7 @@ echo "--------------"
 echo
 
 
-./bin/load-mu-plugins.sh
+./bin/load-mu-plugins.sh || exit $?
 
 UUID=$(date +%s000)
 if [ -z "${NETWORK_NAME_OVERRIDE}" ]; then
