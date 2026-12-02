@@ -13,7 +13,7 @@
 	"devDependencies": {
 		"@automattic/eslint-plugin-wpvip": "^0.13.0",
 		"@babel/plugin-syntax-decorators": "^7.22.10",
-		"@playwright/test": "^1.60.0",
+		"@playwright/test": "^1.65.1",
 		"@types/node": "^24.0.3",
 		"asana-phrase": "^0.0.8",
 		"eslint": "^8.51.0",
