@@ -19,6 +19,6 @@
 		"eslint": "^8.51.0",
 		"eslint-plugin-deprecation": "^3.0.0",
 		"eslint-plugin-playwright": "^2.12.2",
-		"typescript": "^5.2.2"
+		"typescript": "^7.0.2"
 	}
 }
