@@ -9,7 +9,7 @@
 	},
 	"require-dev": {
 		"automattic/vipwpcs": "^3",
-		"guzzlehttp/guzzle": "^7.9",
+		"guzzlehttp/guzzle": "^8.6",
 		"php-stubs/wordpress-tests-stubs": "^7.1",
 		"phpcompatibility/phpcompatibility-wp": "^2",
 		"phpstan/phpstan": "^2.0",
