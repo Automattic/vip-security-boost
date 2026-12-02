@@ -58,8 +58,9 @@ class TestNotifyPrivilegedActivity extends WP_UnitTestCase {
 	 * @preserveGlobalState disabled
 	 */
 	public function test_notify_admin_user_creation_admin_email_empty() {
+		// WordPress keeps the previous address when an empty address is saved.
+		add_filter( 'pre_option_admin_email', '__return_empty_string' );
 		$user_id = self::factory()->user->create( [ 'role' => 'administrator' ] );
-		update_option( 'admin_email', '' );
 
 		Notify_Privileged_Activity::notify_admin_user_creation( $user_id );
 		$this->assertNull( Email::$last_call_args_for_test, 'Email::send was called unexpectedly when admin_email is empty.' );
@@ -70,8 +71,11 @@ class TestNotifyPrivilegedActivity extends WP_UnitTestCase {
 	 * @preserveGlobalState disabled
 	 */
 	public function test_notify_admin_user_creation_admin_email_invalid() {
+		// WordPress sanitizes invalid addresses when saving the option.
+		add_filter( 'pre_option_admin_email', static function () {
+			return 'not-an-email';
+		} );
 		$user_id = self::factory()->user->create( [ 'role' => 'administrator' ] );
-		update_option( 'admin_email', 'not-an-email' );
 
 		Notify_Privileged_Activity::notify_admin_user_creation( $user_id );
 		$this->assertNull( Email::$last_call_args_for_test, 'Email::send was called unexpectedly for invalid admin_email.' );
