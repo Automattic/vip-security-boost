@@ -12,7 +12,7 @@
 	"author": "Automattic",
 	"devDependencies": {
 		"@automattic/eslint-plugin-wpvip": "^0.13.0",
-		"@babel/plugin-syntax-decorators": "^7.22.10",
+		"@babel/plugin-syntax-decorators": "^8.1.5",
 		"@playwright/test": "^1.65.1",
 		"@types/node": "^26.6.11",
 		"asana-phrase": "^0.0.8",
