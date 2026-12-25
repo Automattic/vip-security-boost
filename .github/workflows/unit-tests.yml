@@ -13,8 +13,6 @@ jobs:
       matrix:
         config:
           # PHP 8.3
-          - { wp: 6.5, ms: "0", php: "8.3" }
-          - { wp: 6.5, ms: "1", php: "8.3" }
           - { wp: 6.6, ms: "0", php: "8.3" }
           - { wp: 6.6, ms: "1", php: "8.3" }
           - { wp: 6.7, ms: "0", php: "8.3" }
