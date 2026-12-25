@@ -1334,6 +1334,173 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * An inactive account presenting a session cookie is rejected without its session being
+	 * revoked: WordPress reports only the resolved user ID, so the cookie cannot be proven to be
+	 * the credential that resolved the request. The same cookie works again once the account
+	 * is eligible.
+	 *
+	 * @dataProvider cookie_session_cases
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_cookie_session_enforces_inactivity_policy( string $scheme, bool $inactive, bool $temporary_exemption, bool $blocked ): void {
+		// phpcs:disable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE -- Set and restore the request cookie fixture.
+		$last_seen = $inactive ? strtotime( '-100 days' ) : time();
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, $last_seen );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		if ( $temporary_exemption ) {
+			update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY, time() + DAY_IN_SECONDS );
+		}
+
+		// Use a capability granted only by a filter that needs the resolved user.
+		$elevated_capabilities = static function () {
+			return [ 'test_inactive_users_elevated_capability' ];
+		};
+		$grant_capability      = static function ( $allcaps, $caps, $args, $user ) {
+			if ( wp_get_current_user()->ID === $user->ID ) {
+				$allcaps['test_inactive_users_elevated_capability'] = true;
+			}
+
+			return $allcaps;
+		};
+
+		global $current_user;
+		$previous_user    = $current_user;
+		$previous_cookies = $_COOKIE;
+		$previous_server  = $_SERVER;
+		$previous_screen  = get_current_screen();
+		$expiration       = time() + HOUR_IN_SECONDS;
+		$sessions         = WP_Session_Tokens::get_instance( $this->user_id );
+		$token            = $sessions->create( $expiration );
+		$other_token      = $sessions->create( $expiration );
+		$cookie_keys      = [
+			'auth'        => AUTH_COOKIE,
+			'secure_auth' => SECURE_AUTH_COOKIE,
+			'logged_in'   => LOGGED_IN_COOKIE,
+		];
+
+		$published_user_ids = [];
+		$record_user_change = static function () use ( &$published_user_ids ) {
+			$published_user_ids[] = wp_get_current_user()->ID;
+		};
+
+		add_filter( 'vip_security_boost_inactive_users_elevated_capabilities', $elevated_capabilities );
+		add_filter( 'user_has_cap', $grant_capability, 10, 4 );
+		add_action( 'set_current_user', $record_user_change );
+
+		try {
+			$_SERVER['HTTPS']       = 'secure_auth' === $scheme ? 'on' : 'off';
+			$_SERVER['SERVER_PORT'] = 'secure_auth' === $scheme ? '443' : '80';
+			set_current_screen( 'logged_in' === $scheme ? 'front' : 'dashboard' );
+			$_COOKIE      = [ $cookie_keys[ $scheme ] => wp_generate_auth_cookie( $this->user_id, $expiration, $scheme, $token ) ];
+			$current_user = null;
+			$expected_id  = $blocked ? 0 : $this->user_id;
+
+			$this->assertSame( $expected_id, wp_get_current_user()->ID );
+			$this->assertSame( [ $expected_id ], $published_user_ids );
+			$this->assertTrue( $sessions->verify( $token ) );
+			$this->assertTrue( $sessions->verify( $other_token ) );
+
+			if ( $blocked ) {
+				$this->assertSame( $last_seen, (int) get_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, true ) );
+
+				// The unrevoked cookie becomes usable again once the account is eligible.
+				update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+				$current_user = null;
+
+				$this->assertSame( $this->user_id, wp_get_current_user()->ID );
+			}
+		} finally {
+			remove_action( 'set_current_user', $record_user_change );
+			remove_filter( 'user_has_cap', $grant_capability, 10 );
+			remove_filter( 'vip_security_boost_inactive_users_elevated_capabilities', $elevated_capabilities );
+			set_current_screen( $previous_screen );
+			$current_user = $previous_user;
+			$_COOKIE      = $previous_cookies;
+			$_SERVER      = $previous_server;
+		}
+		// phpcs:enable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE
+	}
+
+	public static function cookie_session_cases(): array {
+		return [
+			'inactive HTTP admin cookie'    => [ 'auth', true, false, true ],
+			'inactive HTTPS admin cookie'   => [ 'secure_auth', true, false, true ],
+			'inactive front-end cookie'     => [ 'logged_in', true, false, true ],
+			'active front-end cookie'       => [ 'logged_in', false, false, false ],
+			'inactive with temporary grace' => [ 'logged_in', true, true, false ],
+		];
+	}
+
+	/**
+	 * A separate authenticator may resolve the inactive account without any request cookie, while
+	 * validating one of its cookies explicitly, or while the request presents that account's valid
+	 * cookie. WordPress reports only the final user ID, so none of this proves that the cookie
+	 * authenticated the request: the session is never revoked, and the inactive account is still
+	 * rejected whenever it is the account that got resolved.
+	 *
+	 * @dataProvider separate_authenticator_cases
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_separate_authenticator_does_not_revoke_inactive_user_session( bool $request_cookie, bool $explicit_validation, bool $same_account ): void {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$expiration  = time() + HOUR_IN_SECONDS;
+		$sessions    = WP_Session_Tokens::get_instance( $this->user_id );
+		$token       = $sessions->create( $expiration );
+		$cookie      = wp_generate_auth_cookie( $this->user_id, $expiration, 'logged_in', $token );
+		$expected_id = $same_account ? 0 : self::factory()->user->create();
+		$resolved_id = $same_account ? $this->user_id : $expected_id;
+
+		// Stand in for a separate authenticator without changing core cookie validation.
+		$resolve_user = function ( $user_id ) use ( $request_cookie, $explicit_validation, $cookie, $resolved_id ) {
+			if ( $request_cookie ) {
+				$this->assertSame( $this->user_id, $user_id );
+			}
+
+			if ( $explicit_validation ) {
+				$this->assertSame( $this->user_id, wp_validate_auth_cookie( $cookie, 'logged_in' ) );
+			}
+
+			return $resolved_id;
+		};
+
+		// phpcs:disable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE -- Set and restore the request cookie fixture.
+		global $current_user;
+		$previous_user    = $current_user;
+		$previous_cookies = $_COOKIE;
+		$previous_screen  = get_current_screen();
+		add_filter( 'determine_current_user', $resolve_user, 30 );
+
+		try {
+			set_current_screen( 'front' );
+			$_COOKIE      = $request_cookie ? [ LOGGED_IN_COOKIE => $cookie ] : [];
+			$current_user = null;
+
+			$this->assertSame( $expected_id, wp_get_current_user()->ID );
+			$this->assertTrue( $sessions->verify( $token ) );
+		} finally {
+			remove_filter( 'determine_current_user', $resolve_user, 30 );
+			set_current_screen( $previous_screen );
+			$current_user = $previous_user;
+			$_COOKIE      = $previous_cookies;
+		}
+		// phpcs:enable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE
+	}
+
+	public static function separate_authenticator_cases(): array {
+		return [
+			'resolves the inactive account without a request cookie'   => [ false, false, true ],
+			'validates an explicit cookie of the inactive account'      => [ false, true, true ],
+			'resolves the inactive account presented in the request cookie' => [ true, false, true ],
+			'resolves a different account than the request cookie'      => [ true, false, false ],
+		];
+	}
+
+	/**
 	 * An inactive user authenticating with an application password gets a 403 instead of
 	 * recursing until the request runs out of memory.
 	 *
@@ -1532,12 +1699,13 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * An inactive user whose elevated capability comes only from a filter is still rejected
-	 * on a REST request, even when they hold none of the configured roles.
+	 * An inactive user whose elevated capability comes only from a filter is rejected when the
+	 * request user is resolved, even when they hold none of the configured roles.
 	 *
-	 * This test runs on a subscriber, so the role fallback cannot catch
-	 * them during user resolution. The user authenticates, then the REST authentication
-	 * check sees the capability and rejects the request with a 403.
+	 * This test runs on a subscriber, so the role fallback cannot catch them while the
+	 * application password check runs, which cannot see filter-granted capabilities. The final
+	 * user resolution check can: the candidate is exposed to capability filters there, so the
+	 * user never authenticates, and the REST request is still refused with a 403.
 	 *
 	 * Runs in a separate process because an earlier test defines XMLRPC_REQUEST, which makes
 	 * _wp_get_current_user() return before it reaches determine_current_user.
@@ -1589,7 +1757,8 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		$resolved = wp_get_current_user();
 
-		$this->assertSame( $user_id, $resolved->ID, 'The grant is invisible during resolution, so the user authenticates' );
+		$this->assertSame( 0, $resolved->ID, 'The filter-granted capability is visible at resolution, so the inactive user does not authenticate' );
+		// Core records the application password before the user is resolved.
 		$this->assertSame( $created[1]['uuid'], rest_get_authenticated_app_password() );
 		$this->assertSame( $last_seen, (int) get_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, true ), 'Authenticating must not record activity for a blocked user' );
 

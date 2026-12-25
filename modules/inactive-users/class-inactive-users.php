@@ -88,6 +88,7 @@ class Inactive_Users {
 
 		if ( self::is_block_action_enabled() ) {
 			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 20, 1 );
+			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
 			add_filter( 'wp_is_application_passwords_available_for_user', [ __CLASS__, 'maybe_block_inactive_user_on_app_password_auth' ], PHP_INT_MAX, 2 );
 			add_filter( 'rest_authentication_errors', [ __CLASS__, 'maybe_return_error_on_rest_auth' ], PHP_INT_MAX, 1 );
 
@@ -200,6 +201,51 @@ class Inactive_Users {
 	}
 
 	/**
+	 * Reject an inactive account once WordPress has resolved the request user.
+	 *
+	 * WordPress reports only the resolved user ID, not the credential that produced it. Even a
+	 * cookie validated during the resolution does not prove that the cookie authenticated the
+	 * request, because an independent authenticator may resolve the same account. The session
+	 * behind an inactive cookie is therefore not revoked here: the cookie is rejected on every
+	 * request while the account is inactive, and it may work again once the account is eligible.
+	 *
+	 * @param int|false $user_id The user ID resolved by WordPress, or false.
+	 * @return int|false The resolved user ID, or false if the account is inactive.
+	 */
+	public static function maybe_block_inactive_resolved_user( $user_id ) {
+		if ( ! $user_id || ! self::is_block_action_enabled() ) {
+			return $user_id;
+		}
+
+		// Capability filters may read the candidate user. Expose it only during
+		// the check, without firing set_current_user or setting up user globals.
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = new \WP_User( $user_id ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Provide the candidate to capability filters without publishing it.
+
+		try {
+			if ( ! self::is_considered_inactive( $user_id ) ) {
+				return $user_id;
+			}
+
+			Logger::info(
+				self::LOG_FEATURE_NAME,
+				'User ' . get_userdata( $user_id )->user_login . ' is flagged as inactive, authentication was blocked.'
+			);
+
+			// Core records the application password before the user is resolved. Without an error
+			// here, REST would treat this as an authenticated application password request made by no user.
+			if ( rest_get_authenticated_app_password() ) {
+				self::$application_password_authentication_error = self::inactive_account_authentication_error();
+			}
+
+			return false;
+		} finally {
+			$current_user = $previous_user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the current user before returning to WordPress.
+		}
+	}
+
+	/**
 	 * Return error on REST authentication, active only when BLOCK mode is enabled
 	 *
 	 * @param \WP_Error|true|null $status The authentication status from the rest_authentication_errors filter.
@@ -213,10 +259,19 @@ class Inactive_Users {
 		// The app password check ran while the current user was still being resolved, so it
 		// couldn't see a capability that only a filter grants. The user is resolved by now.
 		if ( ! is_wp_error( $status ) && rest_get_authenticated_app_password() && self::is_considered_inactive( get_current_user_id() ) ) {
-			return new \WP_Error( 'inactive_account', __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'status' => 403 ) );
+			return self::inactive_account_authentication_error();
 		}
 
 		return $status;
+	}
+
+	/**
+	 * The 403 returned to REST requests and application password authentication of an inactive account.
+	 *
+	 * @return \WP_Error
+	 */
+	private static function inactive_account_authentication_error() {
+		return new \WP_Error( 'inactive_account', __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'status' => 403 ) );
 	}
 
 	/**
@@ -246,7 +301,7 @@ class Inactive_Users {
 
 		try {
 			if ( self::is_considered_inactive( $user->ID ) ) {
-				self::$application_password_authentication_error = new \WP_Error( 'inactive_account', __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'status' => 403 ) );
+				self::$application_password_authentication_error = self::inactive_account_authentication_error();
 
 				return false;
 			}
