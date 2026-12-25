@@ -96,7 +96,7 @@ class Inactive_Users {
 		if ( self::is_block_action_enabled() ) {
 			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 20, 1 );
 			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
-			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MAX );
+			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MIN );
 			add_filter( 'wp_is_application_passwords_available_for_user', [ __CLASS__, 'maybe_block_inactive_user_on_app_password_auth' ], PHP_INT_MAX, 2 );
 			add_filter( 'rest_authentication_errors', [ __CLASS__, 'maybe_return_error_on_rest_auth' ], PHP_INT_MAX, 1 );
 
@@ -258,6 +258,9 @@ class Inactive_Users {
 	 * after it may still resolve an inactive account. Both end in set_current_user, so the
 	 * account is dropped there and left signed out. The session token is not revoked; see
 	 * maybe_block_inactive_resolved_user() for why.
+	 *
+	 * The callback runs before the other observers of the action, so that none of them acts on
+	 * the inactive identity; dropping the account runs the observers again for user 0.
 	 */
 	public static function maybe_block_inactive_current_user() {
 		$user = wp_get_current_user();

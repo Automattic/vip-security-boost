@@ -1546,6 +1546,39 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Other observers of set_current_user never see the inactive account.
+	 *
+	 * An observer hooked at an ordinary priority, such as the forced MFA callback at 10, must not
+	 * act on an identity that is about to be dropped; it sees user 0 instead.
+	 *
+	 * Runs in a separate process for the same reason as the inactive case above: the module must
+	 * be in BLOCK mode for this to prove anything.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_inactive_user_is_not_visible_to_set_current_user_observers() {
+		$observed_user_ids = [];
+
+		$observer = static function () use ( &$observed_user_ids ) {
+			$observed_user_ids[] = get_current_user_id();
+		};
+
+		add_action( 'set_current_user', $observer );
+
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		wp_set_current_user( $this->user_id );
+
+		remove_action( 'set_current_user', $observer );
+
+		$this->assertNotContains( $this->user_id, $observed_user_ids, 'An observer saw the inactive account before it was dropped.' );
+		$this->assertContains( 0, $observed_user_ids, 'The observer did not run.' );
+		$this->assertSame( 0, wp_get_current_user()->ID );
+	}
+
+	/**
 	 * A determine_current_user callback hooked after this module's may still resolve an inactive
 	 * account, overriding the rejection. The account is signed out when WordPress applies that
 	 * resolution, and its session token is not revoked.
