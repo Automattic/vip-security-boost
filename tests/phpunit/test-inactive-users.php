@@ -1,6 +1,7 @@
 <?php
 
 use Automattic\VIP\Security\InactiveUsers\Inactive_Users;
+use Automattic\VIP\Security\Utils\Testable_Logger;
 
 class InactiveUsersTest extends WP_UnitTestCase {
 	private $user_id;
@@ -34,19 +35,19 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	public function tearDown(): void {
-		// Clear the error some tests leave on the class so it cannot leak into the next test.
-		$this->application_password_error_property()->setValue( null, null );
+		// Clear the static state some tests leave on the class so it cannot leak into the next test.
+		$this->static_property( 'application_password_authentication_error' )->setValue( null, null );
+		$this->static_property( 'logged_blocked_user_ids' )->setValue( null, [] );
 
 		wp_delete_user( $this->user_id );
 		parent::tearDown();
 	}
 
 	/**
-	 * The private static Inactive_Users property holding the application password
-	 * authentication error, made accessible.
+	 * A private static Inactive_Users property, made accessible.
 	 */
-	private function application_password_error_property(): ReflectionProperty {
-		$property = ( new ReflectionClass( Inactive_Users::class ) )->getProperty( 'application_password_authentication_error' );
+	private function static_property( string $name ): ReflectionProperty {
+		$property = ( new ReflectionClass( Inactive_Users::class ) )->getProperty( $name );
 		$property->setAccessible( true );
 
 		return $property;
@@ -1323,7 +1324,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$this->assertFalse( $available );
 
 		// Verify that the error was stored properly for REST API usage
-		$error = $this->application_password_error_property()->getValue();
+		$error = $this->static_property( 'application_password_authentication_error' )->getValue();
 
 		$this->assertInstanceOf( 'WP_Error', $error );
 		$this->assertEquals( 'inactive_account', $error->get_error_code() );
@@ -1498,6 +1499,117 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			'resolves the inactive account presented in the request cookie' => [ true, false, true ],
 			'resolves a different account than the request cookie'      => [ true, false, false ],
 		];
+	}
+
+	/**
+	 * Logins that set the current user directly, such as the Jetpack SSO callback, never run the
+	 * resolved-user filter. The inactive account is signed out as soon as WordPress makes it the
+	 * current user, without revoking its session token or refreshing its last-seen time.
+	 *
+	 * Runs in a separate process because an earlier test defines VIP_SECURITY_BOOST_CONFIGS without
+	 * an inactive-users entry, so the module would stay in REPORT mode in the main suite process.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_directly_set_inactive_user_is_signed_out() {
+		$last_seen = strtotime( '-100 days' );
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, $last_seen );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$expiration = time() + HOUR_IN_SECONDS;
+		$sessions   = WP_Session_Tokens::get_instance( $this->user_id );
+		$token      = $sessions->create( $expiration );
+
+		wp_set_current_user( $this->user_id );
+
+		$this->assertSame( 0, wp_get_current_user()->ID );
+		$this->assertTrue( $sessions->verify( $token ) );
+		$this->assertSame( $last_seen, (int) get_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, true ) );
+	}
+
+	/**
+	 * An active account set as the current user directly stays signed in.
+	 *
+	 * Runs in a separate process for the same reason as the inactive case above: the module must
+	 * be in BLOCK mode for this to prove anything.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_directly_set_active_user_stays_signed_in() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		wp_set_current_user( $this->user_id );
+
+		$this->assertSame( $this->user_id, wp_get_current_user()->ID );
+	}
+
+	/**
+	 * A determine_current_user callback hooked after this module's may still resolve an inactive
+	 * account, overriding the rejection. The account is signed out when WordPress applies that
+	 * resolution, and its session token is not revoked.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_inactive_user_resolved_after_block_filter_is_signed_out() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$expiration = time() + HOUR_IN_SECONDS;
+		$sessions   = WP_Session_Tokens::get_instance( $this->user_id );
+		$token      = $sessions->create( $expiration );
+
+		// Same priority as the module's callback but hooked later, so it runs after the rejection.
+		$override_block = function () {
+			return $this->user_id;
+		};
+		add_filter( 'determine_current_user', $override_block, PHP_INT_MAX );
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID );
+			$this->assertTrue( $sessions->verify( $token ) );
+		} finally {
+			remove_filter( 'determine_current_user', $override_block, PHP_INT_MAX );
+			$current_user = $previous_user;
+		}
+	}
+
+	/**
+	 * One request may resolve the same inactive account more than once, for example when REST
+	 * authentication and the resolved-user filter both run. The blocked authentication is logged
+	 * once per account.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_blocked_authentication_is_logged_once_per_request() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+		Testable_Logger::clear_entries();
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID );
+		} finally {
+			$current_user = $previous_user;
+		}
+
+		// The same account is resolved and then set directly, both within the same request.
+		$this->assertFalse( Inactive_Users::maybe_block_inactive_resolved_user( $this->user_id ) );
+		wp_set_current_user( $this->user_id );
+
+		$entries = Testable_Logger::get_entries();
+		$this->assertCount( 1, $entries );
+		$this->assertStringContainsString( 'flagged as inactive, authentication was blocked', $entries[0]['message'] );
 	}
 
 	/**
@@ -1739,11 +1851,14 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			return $allcaps;
 		} );
 
-		// Sanity check: once logged in, the user is elevated and inactive.
-		wp_set_current_user( $user_id );
+		// Sanity check: with the user as the current user, the grant applies and the user is inactive.
+		// The user is exposed directly, because wp_set_current_user() signs an inactive user out.
+		global $current_user;
+		$current_user = $user;
 		// phpcs:ignore WordPress.WP.Capabilities.Unknown -- Granted by the user_has_cap filter above.
 		$this->assertTrue( user_can( $user, 'custom_elevated_cap' ), 'The grant should apply to a logged-in user' );
 		$this->assertTrue( Inactive_Users::is_considered_inactive( $user_id ), 'The user should be considered inactive once logged in' );
+		$current_user = null;
 
 		$created = WP_Application_Passwords::create_new_application_password( $user_id, array( 'name' => 'filter-only-grant' ) );
 		$this->assertNotWPError( $created );
@@ -1752,7 +1867,6 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
 		$_SERVER['PHP_AUTH_PW'] = $created[0];
 
-		global $current_user;
 		$current_user = null;
 
 		$resolved = wp_get_current_user();

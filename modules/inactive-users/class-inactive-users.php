@@ -41,6 +41,13 @@ class Inactive_Users {
 	 */
 	private static $checking_application_password_auth = [];
 
+	/**
+	 * Inactive user IDs whose blocked authentication was already logged in this request.
+	 *
+	 * @var array<int, bool>
+	 */
+	private static $logged_blocked_user_ids = [];
+
 	public static function init() {
 		$inactive_user_configs = Configs::get_module_configs( 'inactive-users' );
 
@@ -89,6 +96,7 @@ class Inactive_Users {
 		if ( self::is_block_action_enabled() ) {
 			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 20, 1 );
 			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
+			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MAX );
 			add_filter( 'wp_is_application_passwords_available_for_user', [ __CLASS__, 'maybe_block_inactive_user_on_app_password_auth' ], PHP_INT_MAX, 2 );
 			add_filter( 'rest_authentication_errors', [ __CLASS__, 'maybe_return_error_on_rest_auth' ], PHP_INT_MAX, 1 );
 
@@ -228,10 +236,7 @@ class Inactive_Users {
 				return $user_id;
 			}
 
-			Logger::info(
-				self::LOG_FEATURE_NAME,
-				'User ' . get_userdata( $user_id )->user_login . ' is flagged as inactive, authentication was blocked.'
-			);
+			self::log_blocked_authentication( $user_id );
 
 			// Core records the application password before the user is resolved. Without an error
 			// here, REST would treat this as an authenticated application password request made by no user.
@@ -243,6 +248,48 @@ class Inactive_Users {
 		} finally {
 			$current_user = $previous_user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the current user before returning to WordPress.
 		}
+	}
+
+	/**
+	 * Reject an inactive account whenever WordPress makes it the current user.
+	 *
+	 * The resolved-user filter cannot see logins that set the current user directly, without
+	 * resolving a request user first, such as the Jetpack SSO callback, and a callback hooked
+	 * after it may still resolve an inactive account. Both end in set_current_user, so the
+	 * account is dropped there and left signed out. The session token is not revoked; see
+	 * maybe_block_inactive_resolved_user() for why.
+	 */
+	public static function maybe_block_inactive_current_user() {
+		$user = wp_get_current_user();
+
+		if ( ! self::is_block_action_enabled() || ! $user->exists() || ! self::is_considered_inactive( $user->ID ) ) {
+			return;
+		}
+
+		self::log_blocked_authentication( $user->ID );
+
+		wp_set_current_user( 0 );
+	}
+
+	/**
+	 * Log a blocked authentication once per inactive account and request.
+	 *
+	 * One request may resolve the same inactive account more than once, for example when REST
+	 * authentication and the resolved-user filter both run.
+	 *
+	 * @param int $user_id The inactive user ID.
+	 */
+	private static function log_blocked_authentication( $user_id ) {
+		if ( isset( self::$logged_blocked_user_ids[ $user_id ] ) ) {
+			return;
+		}
+
+		self::$logged_blocked_user_ids[ $user_id ] = true;
+
+		Logger::info(
+			self::LOG_FEATURE_NAME,
+			'User ' . get_userdata( $user_id )->user_login . ' is flagged as inactive, authentication was blocked.'
+		);
 	}
 
 	/**
