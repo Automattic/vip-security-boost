@@ -23,9 +23,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: mu-plugins
-          key: ${{ runner.os }}-build-pr-${{ github.event.pull_request.number }}
-          restore-keys: |
-            ${{ runner.os }}-build-pr-
+          key: ${{ runner.os }}-vip-mu-plugins-${{ hashFiles('bin/load-mu-plugins.sh') }}
 
       - name: Download mu-plugins
         run: ./bin/load-mu-plugins.sh
