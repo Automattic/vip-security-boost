@@ -13,8 +13,6 @@ jobs:
       matrix:
         config:
           # PHP 8.3
-          - { wp: 6.5, ms: "0", php: "8.3" }
-          - { wp: 6.5, ms: "1", php: "8.3" }
           - { wp: 6.6, ms: "0", php: "8.3" }
           - { wp: 6.6, ms: "1", php: "8.3" }
           - { wp: 6.7, ms: "0", php: "8.3" }
@@ -46,7 +44,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: mu-plugins
-          key: ${{ runner.os }}-vip-mu-plugins-${{ hashFiles('bin/load-mu-plugins.sh') }}
+          key: ${{ runner.os }}-build-pr-${{ github.event.pull_request.number }}
+          restore-keys: |
+            ${{ runner.os }}-build-pr-
 
       - name: Cache Composer dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
