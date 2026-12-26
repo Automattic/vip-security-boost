@@ -218,11 +218,9 @@ class Inactive_Users {
 			return $user;
 		}
 
-		if ( $user->ID && self::is_considered_inactive( $user->ID ) ) {
-			Logger::info(
-				self::LOG_FEATURE_NAME,
-				'User ' . $user->user_login . ' is flagged as inactive, login was blocked.'
-			);
+		if ( $user->ID && self::is_inactive_when_current( $user ) ) {
+			self::log_blocked_authentication( $user, 'User ' . $user->user_login . ' is flagged as inactive, login was blocked.' );
+
 			if ( Context::is_xmlrpc_api() ) {
 				add_filter('xmlrpc_login_error', function () {
 					return new \IXR_Error( 403, __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ) );
@@ -312,6 +310,13 @@ class Inactive_Users {
 
 		self::log_blocked_authentication( $user );
 
+		// Core records the application password before the request user is resolved, and the
+		// account may become inactive between that resolution and its assignment; see
+		// maybe_block_inactive_resolved_user().
+		if ( rest_get_authenticated_app_password() ) {
+			self::$application_password_authentication_error = self::inactive_account_authentication_error();
+		}
+
 		wp_set_current_user( 0 );
 	}
 
@@ -326,9 +331,15 @@ class Inactive_Users {
 	 * itself, the logger would run the authenticators again, in the middle of one of them, and
 	 * attribute the entry to whoever they resolved.
 	 *
-	 * @param \WP_User $user The inactive account.
+	 * @param \WP_User $user    The inactive account.
+	 * @param string   $message The entry to log. The password login has its own wording, which
+	 *                          searches for blocked logins rely on.
 	 */
-	private static function log_blocked_authentication( \WP_User $user ) {
+	private static function log_blocked_authentication( \WP_User $user, ?string $message = null ) {
+		if ( null === $message ) {
+			$message = 'User ' . $user->user_login . ' is flagged as inactive, authentication was blocked.';
+		}
+
 		if ( isset( self::$logged_blocked_user_ids[ $user->ID ] ) ) {
 			return;
 		}
@@ -341,10 +352,7 @@ class Inactive_Users {
 		$current_user  = $user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Attribute the log entry to the inactive account; see above.
 
 		try {
-			Logger::info(
-				self::LOG_FEATURE_NAME,
-				'User ' . $user->user_login . ' is flagged as inactive, authentication was blocked.'
-			);
+			Logger::info( self::LOG_FEATURE_NAME, $message );
 		} finally {
 			$current_user = $previous_user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the current user once the entry is logged.
 		}

@@ -1704,6 +1704,112 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A password login of an inactive account is refused at the authenticate filter, before any
+	 * request user is resolved. The refusal is logged against the account without resolving it,
+	 * and once although the same request refuses the account again.
+	 *
+	 * Runs in a separate process because an earlier test defines XMLRPC_REQUEST, which makes
+	 * _wp_get_current_user() return before it reaches determine_current_user, hiding a resolution.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_refused_password_login_is_logged_once_without_resolving_the_user() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+		Testable_Logger::clear_entries();
+
+		// Counts how often WordPress runs the authenticators while the login is refused.
+		$resolutions = 0;
+		add_filter( 'determine_current_user', function ( $current ) use ( &$resolutions ) {
+			++$resolutions;
+
+			return $current;
+		} );
+
+		$user = get_userdata( $this->user_id );
+
+		// No request user has been resolved at this point of a password login.
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$refusal = Inactive_Users::maybe_block_inactive_user_on_authenticate( $user );
+		} finally {
+			$current_user = $previous_user;
+		}
+
+		$this->assertWPError( $refusal );
+		$this->assertSame( 'inactive_account', $refusal->get_error_code() );
+		$this->assertSame( 0, $resolutions, 'Logging the refused password login resolved the user.' );
+
+		$this->assertWPError( Inactive_Users::maybe_block_inactive_user_on_authenticate( $user ) );
+
+		$entries = Testable_Logger::get_entries();
+		$this->assertCount( 1, $entries, 'The refused password login was logged more than once.' );
+		$this->assertStringContainsString( 'flagged as inactive, login was blocked', $entries[0]['message'] );
+	}
+
+	/**
+	 * REST records an application password before the request user is resolved. An account that
+	 * is inactive only by the time WordPress makes it the current user — here, its last activity
+	 * dates from before the inactivity period once the resolution is over — is signed out at the
+	 * assignment, and REST reports the inactive account rather than a request made by no user.
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_account_inactive_at_assignment_is_reported_to_rest_with_application_password() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$created = WP_Application_Passwords::create_new_application_password( $this->user_id, array( 'name' => 'assignment-only' ) );
+		$this->assertNotWPError( $created );
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
+		$_SERVER['PHP_AUTH_USER'] = get_userdata( $this->user_id )->user_login;
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
+		$_SERVER['PHP_AUTH_PW'] = $created[0];
+
+		// Core authenticates application passwords only where they are available and for API requests.
+		add_filter( 'wp_is_application_passwords_available', '__return_true' );
+		add_filter( 'application_password_is_api_request', '__return_true' );
+
+		// Runs after the module's own callback at the same priority, once the resolution allowed the account.
+		add_filter(
+			'determine_current_user',
+			function ( $user_id ) {
+				update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+
+				return $user_id;
+			},
+			PHP_INT_MAX
+		);
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID, 'The account inactive at its assignment stayed signed in.' );
+		} finally {
+			$current_user = $previous_user;
+		}
+
+		$this->assertSame( $created[1]['uuid'], rest_get_authenticated_app_password(), 'Core must record the application password for the REST report to be checked.' );
+
+		$error = apply_filters( 'rest_authentication_errors', null );
+		$this->assertInstanceOf( 'WP_Error', $error, 'REST treats the request as made by no user rather than report the inactive account.' );
+		$this->assertSame( 'inactive_account', $error->get_error_code() );
+		$this->assertSame( 403, $error->get_error_data()['status'] );
+
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
+		unset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] );
+	}
+
+	/**
 	 * The Jetpack SSO callback signs its account in without resolving a request user first, and
 	 * sets the current user only after the session cookie, wp_login and a JSON API authorization
 	 * token. The login of an inactive account is rejected at the start of the callback instead,
@@ -2188,25 +2294,28 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 	/**
 	 * Jetpack's XML-RPC method list, with the stand-in's disconnect method among the methods
-	 * Jetpack registers for a user token, as Jetpack builds it.
+	 * Jetpack registers for a user token, as Jetpack builds it: the list passes through
+	 * jetpack_xmlrpc_methods for a user token only, so a request Jetpack authenticated with a
+	 * blog token never has these methods.
 	 *
 	 * @param object           $sso  The stand-in for Jetpack's SSO class.
 	 * @param \WP_User|boolean $user The account Jetpack's user token authenticated, or false.
 	 * @return array<string, callable>
 	 */
 	private function jetpack_xmlrpc_methods( object $sso, $user = false ) {
-		return apply_filters(
-			'jetpack_xmlrpc_methods',
-			[
-				'jetpack.idcUrlValidation'       => '__return_true',
-				'jetpack.testAPIUserCode'        => '__return_true',
-				'jetpack.updateAttachmentParent' => '__return_true',
-				'metaWeblog.newMediaObject'      => '__return_true',
-				'jetpack.userDisconnect'         => [ $sso, 'xmlrpc_user_disconnect' ],
-			],
-			[],
-			$user
-		);
+		$methods = [
+			'jetpack.idcUrlValidation'       => '__return_true',
+			'jetpack.testAPIUserCode'        => '__return_true',
+			'jetpack.updateAttachmentParent' => '__return_true',
+			'metaWeblog.newMediaObject'      => '__return_true',
+			'jetpack.userDisconnect'         => [ $sso, 'xmlrpc_user_disconnect' ],
+		];
+
+		if ( ! $user instanceof \WP_User ) {
+			return $methods;
+		}
+
+		return apply_filters( 'jetpack_xmlrpc_methods', $methods, [], $user );
 	}
 
 	/**
@@ -2504,6 +2613,57 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
 		unset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] );
+		wp_delete_user( $user_id );
+	}
+
+	/**
+	 * A password login is checked while the request is made by no user, and whether the account is
+	 * elevated is decided by capability filters that may read the current user. The account is
+	 * exposed to them for the check only, as it is when the request user is resolved. Otherwise the
+	 * login of an inactive account is not refused there and proceeds to a session and wp_login.
+	 */
+	public function test_password_login_of_user_whose_elevated_capability_is_only_filter_granted_is_rejected() {
+		$user_id = $this->factory->user->create([
+			'role'            => 'subscriber',
+			'user_registered' => gmdate( 'Y-m-d H:i:s', strtotime( '-100 days' ) ),
+		]);
+		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-91 days' ) );
+		delete_user_meta( $user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+		$user = new WP_User( $user_id );
+
+		$elevated_capabilities_filter = static function () {
+			return [ 'custom_elevated_cap' ];
+		};
+		add_filter( 'vip_security_boost_inactive_users_elevated_capabilities', $elevated_capabilities_filter );
+
+		// Grants the capability only when the account is the current user.
+		$grant_filter = static function ( $allcaps ) {
+			if ( get_current_user_id() ) {
+				$allcaps['custom_elevated_cap'] = true;
+			}
+
+			return $allcaps;
+		};
+		add_filter( 'user_has_cap', $grant_filter );
+
+		// Sanity check: the grant makes the account inactive once it acts as the current user.
+		global $current_user;
+		$current_user = $user;
+		// phpcs:ignore WordPress.WP.Capabilities.Unknown -- Granted by the user_has_cap filter above.
+		$this->assertTrue( user_can( $user, 'custom_elevated_cap' ), 'The grant should apply to the account acting as the current user' );
+		$this->assertTrue( Inactive_Users::is_considered_inactive( $user_id ), 'The account should be considered inactive once it acts as the current user' );
+
+		// A password login is checked while the request is made by no user.
+		$current_user = null;
+
+		$authenticated = Inactive_Users::maybe_block_inactive_user_on_authenticate( $user );
+
+		remove_filter( 'vip_security_boost_inactive_users_elevated_capabilities', $elevated_capabilities_filter );
+		remove_filter( 'user_has_cap', $grant_filter );
+
+		$this->assertWPError( $authenticated, 'The password login of the inactive account was not refused' );
+		$this->assertSame( 'inactive_account', $authenticated->get_error_code() );
+
 		wp_delete_user( $user_id );
 	}
 }
