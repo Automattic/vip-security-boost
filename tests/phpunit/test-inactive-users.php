@@ -50,6 +50,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		// Clear the static state some tests leave on the class so it cannot leak into the next test.
 		$this->static_property( 'application_password_authentication_error' )->setValue( null, null );
 		$this->static_property( 'logged_blocked_user_ids' )->setValue( null, [] );
+		$this->static_property( 'inactive_resolved_user_ids' )->setValue( null, [] );
 		$this->static_property( 'inactive_jetpack_xmlrpc_user_id' )->setValue( null, null );
 		Jetpack_SSO_Helpers::reset_mock();
 
@@ -1389,10 +1390,11 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$sessions         = WP_Session_Tokens::get_instance( $this->user_id );
 		$token            = $sessions->create( $expiration );
 		$other_token      = $sessions->create( $expiration );
-		$cookie_keys      = [
-			'auth'        => AUTH_COOKIE,
-			'secure_auth' => SECURE_AUTH_COOKIE,
-			'logged_in'   => LOGGED_IN_COOKIE,
+		// WordPress defines the cookie names at runtime; constant() keeps static analysis from looking for them.
+		$cookie_keys = [
+			'auth'        => constant( 'AUTH_COOKIE' ),
+			'secure_auth' => constant( 'SECURE_AUTH_COOKIE' ),
+			'logged_in'   => constant( 'LOGGED_IN_COOKIE' ),
 		];
 
 		$published_user_ids = [];
@@ -1423,8 +1425,10 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			if ( $blocked ) {
 				$this->assertSame( $last_seen, (int) get_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, true ) );
 
-				// The unrevoked cookie becomes usable again once the account is eligible.
+				// A denial stands for the rest of its request. Start a new one, where the unrevoked
+				// cookie is usable again now that the account is eligible.
 				update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+				$this->static_property( 'inactive_resolved_user_ids' )->setValue( null, [] );
 				$current_user = null;
 
 				$this->assertSame( $this->user_id, wp_get_current_user()->ID );
@@ -1495,7 +1499,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		try {
 			set_current_screen( 'front' );
-			$_COOKIE      = $request_cookie ? [ LOGGED_IN_COOKIE => $cookie ] : [];
+			$_COOKIE      = $request_cookie ? [ constant( 'LOGGED_IN_COOKIE' ) => $cookie ] : [];
 			$current_user = null;
 
 			$this->assertSame( $expected_id, wp_get_current_user()->ID );
@@ -1860,6 +1864,81 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
 		unset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] );
+	}
+
+	/**
+	 * An account denied as inactive while its request user was resolved stays denied when WordPress
+	 * sets it as the current user. The inactivity depends on filters that read the request, and
+	 * the account may also change while the request runs; the account here is elevated, and
+	 * therefore inactive, while it is resolved and not any more when it is set, and is still
+	 * signed out. The denial is the account's own: an active account set afterwards stays signed in.
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_account_denied_when_resolved_stays_signed_out_when_a_later_inactivity_check_passes() {
+		$user_id = $this->factory->user->create( [
+			'role'            => 'subscriber',
+			'user_registered' => gmdate( 'Y-m-d H:i:s', strtotime( '-100 days' ) ),
+		] );
+		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-91 days' ) );
+		delete_user_meta( $user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		// Stands for an account that is elevated only for as long as the request says so.
+		$request = new class() {
+			/** @var bool */
+			public $elevated = true;
+		};
+		add_filter( 'vip_security_boost_inactive_users_elevated_capabilities', static function () {
+			return [ 'custom_elevated_cap' ];
+		} );
+		add_filter( 'user_has_cap', static function ( $allcaps ) use ( $request ) {
+			if ( $request->elevated ) {
+				$allcaps['custom_elevated_cap'] = true;
+			}
+
+			return $allcaps;
+		} );
+
+		// Stands for the authenticator that resolved the account.
+		$authenticator = static function () use ( $user_id ) {
+			return $user_id;
+		};
+		add_filter( 'determine_current_user', $authenticator, 10 );
+
+		// Runs after the module's own callback at the same priority, once the resolution denied the account.
+		$resolved_id  = null;
+		$after_denial = function ( $resolved ) use ( $request, &$resolved_id ) {
+			$resolved_id       = $resolved;
+			$request->elevated = false;
+
+			return $resolved;
+		};
+		add_filter( 'determine_current_user', $after_denial, PHP_INT_MAX );
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID, 'An account that passed the inactivity check at its assignment was set as the current user although it was denied when it was resolved.' );
+		} finally {
+			remove_filter( 'determine_current_user', $authenticator, 10 );
+			remove_filter( 'determine_current_user', $after_denial, PHP_INT_MAX );
+			$current_user = $previous_user;
+		}
+
+		$this->assertSame( $user_id, $resolved_id, 'The account denied as inactive was not passed on to the later authenticators.' );
+
+		$active_user_id = $this->factory->user->create();
+		update_user_meta( $active_user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+		wp_set_current_user( $active_user_id );
+		$this->assertSame( $active_user_id, get_current_user_id(), 'The denial of another account signed out an active account.' );
+
+		wp_delete_user( $active_user_id );
+		wp_delete_user( $user_id );
 	}
 
 	/**
@@ -2282,6 +2361,33 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$this->assertSame( [], Jetpack_SSO_Helpers::$disconnected_user_ids, 'An unresolved request disconnected an account.' );
 		$this->assertSame( [], $sso->disconnected_user_ids, 'An unresolved request was left to Jetpack.' );
 		$this->assertSame( '', get_user_meta( $this->user_id, 'jetpack_force_logout', true ) );
+	}
+
+	/**
+	 * An inactive account's user token keeps its permission to disconnect only that account also
+	 * when the account becomes eligible again between the method list and the method call: the
+	 * account is disconnected through the local account that was already authorized, not through
+	 * a second lookup of the WP.com account, which may be linked to another local account meanwhile.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_xmlrpc_user_token_of_inactive_user_stays_scoped_after_account_becomes_active() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$sso     = $this->jetpack_sso_stand_in();
+		$methods = $this->jetpack_xmlrpc_methods( $sso, get_userdata( $this->user_id ) );
+		$server  = new IXR_Server( $methods, false, true );
+
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		$this->assertTrue( $server->call( 'jetpack.userDisconnect', [ 123 ] ), 'The account was not disconnected.' );
+		$this->assertSame( [ $this->user_id ], Jetpack_SSO_Helpers::$disconnected_user_ids, 'The account was not disconnected through the local account that was already authorized.' );
+		$this->assertSame( [], $sso->disconnected_user_ids, "Jetpack's own disconnect method ran and looked the WP.com account up again." );
+		$this->assertEmpty( get_user_meta( $this->user_id, 'wpcom_user_id', true ), 'The account remains linked to the WP.com account.' );
+		$this->assertSame( '1', get_user_meta( $this->user_id, 'jetpack_force_logout', true ), 'The account was not marked as logged out.' );
+		$this->assertSame( 0, get_current_user_id(), 'Disconnecting the account signed it in.' );
 	}
 
 	/**

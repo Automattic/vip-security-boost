@@ -50,6 +50,15 @@ class Inactive_Users {
 	private static $logged_blocked_user_ids = [];
 
 	/**
+	 * Inactive user IDs denied while being resolved as the current user, see
+	 * maybe_block_inactive_resolved_user(). The denial is applied when the account is set as the
+	 * current user, whatever an inactivity check made moments later returns.
+	 *
+	 * @var array<int, bool>
+	 */
+	private static $inactive_resolved_user_ids = [];
+
+	/**
 	 * Jetpack's own jetpack.userDisconnect method, see keep_jetpack_user_disconnect_working().
 	 *
 	 * @var callable|null
@@ -247,7 +256,8 @@ class Inactive_Users {
 	 * callbacks see the account WordPress resolved. Returning false would tell a later callback
 	 * that nothing was resolved and let it sign in another account with another credential. The
 	 * inactive account is signed out when WordPress sets it as the current user, see
-	 * maybe_block_inactive_current_user().
+	 * maybe_block_inactive_current_user(), which applies the denial made here even if a new
+	 * inactivity check would then pass.
 	 *
 	 * @param int|false $user_id The user ID resolved by WordPress, or false.
 	 * @return int|false The resolved user ID, unchanged.
@@ -264,6 +274,8 @@ class Inactive_Users {
 		}
 
 		self::log_blocked_authentication( $user );
+
+		self::$inactive_resolved_user_ids[ $user->ID ] = true;
 
 		// Core records the application password before the user is resolved. Without an error
 		// here, REST would treat this as an authenticated application password request made by no user.
@@ -307,11 +319,22 @@ class Inactive_Users {
 	 *
 	 * The callback runs before the other observers of the action, so that none of them acts on
 	 * the inactive identity; dropping the account runs the observers again for user 0.
+	 *
+	 * An account denied while the request user was resolved stays denied for the rest of the
+	 * request. The inactivity of an account depends on filters that read the request, and the
+	 * account state itself may change while the request runs; neither should let an account that
+	 * was denied as inactive be set as the current user moments later.
 	 */
 	public static function maybe_block_inactive_current_user() {
 		$user = wp_get_current_user();
 
-		if ( ! self::is_block_action_enabled() || ! $user->exists() || ! self::is_considered_inactive( $user->ID ) ) {
+		if ( ! self::is_block_action_enabled() || ! $user->exists() ) {
+			return;
+		}
+
+		$denied_when_resolved = isset( self::$inactive_resolved_user_ids[ $user->ID ] );
+
+		if ( ! $denied_when_resolved && ! self::is_considered_inactive( $user->ID ) ) {
 			return;
 		}
 
@@ -476,7 +499,10 @@ class Inactive_Users {
 	 * - The request was authenticated with the user token of an inactive account, which is only
 	 *   allowed to disconnect itself, see restrict_jetpack_xmlrpc_methods_for_inactive_user(). The
 	 *   account is resolved here first; an argument Jetpack's method would resolve differently,
-	 *   or to another account, is refused before Jetpack sees it.
+	 *   or to another account, is refused before Jetpack sees it. The account resolved here is the
+	 *   one disconnected, whether or not it is still found inactive: the inactivity was decided
+	 *   when the token was limited to this method, and Jetpack's method would look the WordPress.com
+	 *   user ID up again, which a relink in between could turn into another account.
 	 *
 	 * @param mixed $args The XML-RPC method arguments.
 	 * @return mixed Jetpack's result, or an \IXR_Error.
@@ -491,8 +517,13 @@ class Inactive_Users {
 			return new \IXR_Error( 403, __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ) );
 		}
 
-		if ( null === $target || ! self::is_block_action_enabled() || ! self::is_inactive_when_current( $target ) ) {
-			// Jetpack's method answers for an account the site does not know, or for an active account.
+		if ( null === $target ) {
+			// Jetpack's method answers for an account the site does not know.
+			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
+		}
+
+		if ( null === $inactive_caller_id && ! ( self::is_block_action_enabled() && self::is_inactive_when_current( $target ) ) ) {
+			// Jetpack's method answers for an active account.
 			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
 		}
 
@@ -500,7 +531,7 @@ class Inactive_Users {
 	}
 
 	/**
-	 * Disconnect an inactive account from WordPress.com, acting on the account already resolved.
+	 * Disconnect an account from WordPress.com, acting on the account already resolved.
 	 *
 	 * This is Jetpack's disconnect method for an account, without the lookup by WordPress.com
 	 * user ID and without the current-user change: the account is marked so that Jetpack logs it
@@ -508,7 +539,7 @@ class Inactive_Users {
 	 * account resolved by disconnect_jetpack_user() keeps a relink between the two lookups of
 	 * Jetpack's method from disconnecting a different account.
 	 *
-	 * @param \WP_User $account The inactive account to disconnect.
+	 * @param \WP_User $account The account to disconnect.
 	 * @return true
 	 */
 	private static function disconnect_inactive_jetpack_account( $account ) {

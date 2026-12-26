@@ -2,8 +2,6 @@ includes:
 	- phpstan-baseline.neon
 	- vendor/szepeviktor/phpstan-wordpress/extension.neon
 parameters:
-  bootstrapFiles:
-    - phpstan-bootstrap.php
   level: 5
   paths:
     - modules
