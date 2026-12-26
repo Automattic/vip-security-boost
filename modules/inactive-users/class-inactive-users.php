@@ -6,6 +6,7 @@ use Automattic\VIP\Security\Utils\Logger;
 use Automattic\VIP\Security\Utils\Configs;
 use Automattic\VIP\Security\Utils\Capability_Utils;
 use Automattic\VIP\Security\Utils\Users_Query_Utils;
+use Automattic\Jetpack\Connection\SSO\Helpers as Jetpack_SSO_Helpers;
 
 class Inactive_Users {
 	protected static $considered_inactive_after_days;
@@ -234,16 +235,22 @@ class Inactive_Users {
 	}
 
 	/**
-	 * Reject an inactive account once WordPress has resolved the request user.
+	 * Mark an inactive account for denial once WordPress has resolved the request user.
 	 *
 	 * WordPress reports only the resolved user ID, not the credential that produced it. Even a
 	 * cookie validated during the resolution does not prove that the cookie authenticated the
 	 * request, because an independent authenticator may resolve the same account. The session
-	 * behind an inactive cookie is therefore not revoked here: the cookie is rejected on every
-	 * request while the account is inactive, and it may work again once the account is eligible.
+	 * behind an inactive cookie is therefore not revoked: the account is rejected on every
+	 * request while it is inactive, and the cookie may work again once the account is eligible.
+	 *
+	 * The resolved user ID is passed on unchanged so that the remaining determine_current_user
+	 * callbacks see the account WordPress resolved. Returning false would tell a later callback
+	 * that nothing was resolved and let it sign in another account with another credential. The
+	 * inactive account is signed out when WordPress sets it as the current user, see
+	 * maybe_block_inactive_current_user().
 	 *
 	 * @param int|false $user_id The user ID resolved by WordPress, or false.
-	 * @return int|false The resolved user ID, or false if the account is inactive.
+	 * @return int|false The resolved user ID, unchanged.
 	 */
 	public static function maybe_block_inactive_resolved_user( $user_id ) {
 		if ( ! $user_id || ! self::is_block_action_enabled() ) {
@@ -264,7 +271,7 @@ class Inactive_Users {
 			self::$application_password_authentication_error = self::inactive_account_authentication_error();
 		}
 
-		return false;
+		return $user_id;
 	}
 
 	/**
@@ -292,11 +299,11 @@ class Inactive_Users {
 	/**
 	 * Reject an inactive account whenever WordPress makes it the current user.
 	 *
-	 * The resolved-user filter cannot see logins that set the current user directly, without
-	 * resolving a request user first, such as the Jetpack SSO callback, and a callback hooked
-	 * after it may still resolve an inactive account. Both end in set_current_user, so the
-	 * account is dropped there and left signed out. The session token is not revoked; see
-	 * maybe_block_inactive_resolved_user() for why.
+	 * The resolved-user filter leaves the inactive account in place for the remaining
+	 * determine_current_user callbacks, and logins that set the current user directly, without
+	 * resolving a request user first, such as the Jetpack SSO callback, never pass that filter.
+	 * Both end in set_current_user, so the account is dropped there and left signed out. The
+	 * session token is not revoked; see maybe_block_inactive_resolved_user() for why.
 	 *
 	 * The callback runs before the other observers of the action, so that none of them acts on
 	 * the inactive identity; dropping the account runs the observers again for user 0.
@@ -461,12 +468,11 @@ class Inactive_Users {
 	 * request has exactly one, which is how this method receives them. The disconnect is left to
 	 * Jetpack's method, except in two cases:
 	 *
-	 * - The account to disconnect is inactive. Jetpack's method would sign it out through the
-	 *   guard and act on user 0, so the account is made the current user for the duration of the
-	 *   method only, without firing set_current_user: wp_set_current_user() then has nothing to do
-	 *   for that account, and the method gets the account it expects. The previous current user is
-	 *   restored once the method returns, whether it returned normally or threw, unless the method
-	 *   switched to another account.
+	 * - The account to disconnect is inactive. Jetpack's method looks the WordPress.com user ID
+	 *   up again, sets the account it finds as the current user and acts on what
+	 *   wp_set_current_user() returns, which the current-user guard would turn into user 0. The
+	 *   account linked to the ID here is disconnected directly instead, see
+	 *   disconnect_inactive_jetpack_account(); nothing is made the current user.
 	 * - The request was authenticated with the user token of an inactive account, which is only
 	 *   allowed to disconnect itself, see restrict_jetpack_xmlrpc_methods_for_inactive_user(). The
 	 *   account is resolved here first; an argument Jetpack's method would resolve differently,
@@ -490,18 +496,27 @@ class Inactive_Users {
 			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
 		}
 
-		global $current_user;
+		return self::disconnect_inactive_jetpack_account( $target );
+	}
 
-		$previous_user = $current_user;
-		$current_user  = $target; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Keep Jetpack's method from publishing the inactive account through set_current_user.
+	/**
+	 * Disconnect an inactive account from WordPress.com, acting on the account already resolved.
+	 *
+	 * This is Jetpack's disconnect method for an account, without the lookup by WordPress.com
+	 * user ID and without the current-user change: the account is marked so that Jetpack logs it
+	 * out, and its connection, which carries the WordPress.com link, is deleted. Acting on the
+	 * account resolved by disconnect_jetpack_user() keeps a relink between the two lookups of
+	 * Jetpack's method from disconnecting a different account.
+	 *
+	 * @param \WP_User $account The inactive account to disconnect.
+	 * @return true
+	 */
+	private static function disconnect_inactive_jetpack_account( $account ) {
+		update_user_meta( $account->ID, 'jetpack_force_logout', '1' );
 
-		try {
-			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
-		} finally {
-			if ( get_current_user_id() === $target->ID ) {
-				$current_user = $previous_user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the current user before returning to IXR_Server.
-			}
-		}
+		Jetpack_SSO_Helpers::delete_connection_for_user( $account->ID );
+
+		return true;
 	}
 
 	/**
