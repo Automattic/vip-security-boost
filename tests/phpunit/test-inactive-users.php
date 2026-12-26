@@ -8,6 +8,17 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	private $elevated_roles                 = [ 'administrator' ];
 	private $considered_inactive_after_days = 90;
 
+	/**
+	 * The methods Jetpack adds to every XML-RPC request, after the methods of a user token
+	 * request went through jetpack_xmlrpc_methods.
+	 */
+	private const JETPACK_UNAUTHENTICATED_XMLRPC_METHODS = [
+		'jetpack.disconnectBlog',
+		'jetpack.jsonAPI',
+		'jetpack.featuresAvailable',
+		'jetpack.featuresEnabled',
+	];
+
 	public function setUp(): void {
 		parent::setUp();
 
@@ -38,7 +49,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		// Clear the static state some tests leave on the class so it cannot leak into the next test.
 		$this->static_property( 'application_password_authentication_error' )->setValue( null, null );
 		$this->static_property( 'logged_blocked_user_ids' )->setValue( null, [] );
-		$this->static_property( 'inactive_jetpack_xmlrpc_user_id' )->setValue( null, 0 );
+		$this->static_property( 'inactive_jetpack_xmlrpc_user_id' )->setValue( null, null );
 
 		wp_delete_user( $this->user_id );
 		parent::tearDown();
@@ -1647,6 +1658,52 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The blocked authentication is logged against the account that was refused. Logging reads
+	 * the current user, which would resolve it again while the resolution that logs is still
+	 * running, so the account is the current user for the duration of the log entry only.
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_blocked_authentication_is_logged_without_resolving_the_user_again() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+		Testable_Logger::clear_entries();
+
+		// Stand in for an authenticator that resolves the inactive account, counting how often
+		// WordPress runs the authenticators.
+		$resolutions = 0;
+		add_filter( 'determine_current_user', function ( $current ) use ( &$resolutions ) {
+			++$resolutions;
+
+			// Give up rather than let a regression exhaust memory and kill the test run.
+			if ( $resolutions > 10 ) {
+				return $current;
+			}
+
+			return $this->user_id;
+		} );
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID );
+		} finally {
+			$current_user = $previous_user;
+		}
+
+		$this->assertSame( 1, $resolutions, 'Logging the blocked authentication resolved the user again.' );
+
+		$entries = Testable_Logger::get_entries();
+		$this->assertCount( 1, $entries );
+		$this->assertStringContainsString( 'flagged as inactive, authentication was blocked', $entries[0]['message'] );
+	}
+
+	/**
 	 * The Jetpack SSO callback signs its account in without resolving a request user first, and
 	 * sets the current user only after the session cookie, wp_login and a JSON API authorization
 	 * token. The login of an inactive account is rejected at the start of the callback instead,
@@ -1981,6 +2038,86 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The user token of an inactive account only disconnects that account, so the account the
+	 * request names is found before Jetpack's method sees it. A request naming an account the
+	 * site does not know, no account, or a malformed ID is refused rather than left to Jetpack,
+	 * which would act on whatever it makes of the argument. Requests without such a token keep
+	 * Jetpack's answer, see test_jetpack_xmlrpc_request_without_inactive_user_token_gets_jetpacks_answer_for_an_unresolved_target().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_xmlrpc_user_token_of_inactive_user_cannot_disconnect_an_unresolved_target() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$sso     = $this->jetpack_sso_stand_in();
+		$methods = $this->jetpack_xmlrpc_methods( $sso, get_userdata( $this->user_id ) );
+		$server  = new IXR_Server( $methods, false, true );
+
+		// IXR_Server passes a request's single argument as that argument, so the malformed
+		// request is the first of two arguments, a struct where the ID is expected.
+		$unresolved_requests = [
+			[ 999 ],
+			[],
+			[ [ 'wpcom_user_id' => 123 ], 1 ],
+		];
+
+		foreach ( $unresolved_requests as $request ) {
+			$error = $server->call( 'jetpack.userDisconnect', $request );
+
+			$this->assertInstanceOf( IXR_Error::class, $error, 'The request was left to Jetpack: ' . wp_json_encode( $request ) );
+			$this->assertSame( 403, $error->code );
+		}
+
+		$this->assertSame( [], $sso->disconnected_user_ids, 'An unresolved request disconnected an account.' );
+		$this->assertSame( '', get_user_meta( $this->user_id, 'jetpack_force_logout', true ) );
+	}
+
+	/**
+	 * Only a request authenticated with the user token of an inactive account has to name that
+	 * account. Any other request naming an account the site does not know gets Jetpack's answer.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_xmlrpc_request_without_inactive_user_token_gets_jetpacks_answer_for_an_unresolved_target() {
+		$sso    = $this->jetpack_sso_stand_in();
+		$server = new IXR_Server( $this->jetpack_xmlrpc_methods( $sso ), false, true );
+
+		$this->assertFalse( $server->call( 'jetpack.userDisconnect', [ 999 ] ), 'An unresolved request without an inactive account\'s user token was refused.' );
+	}
+
+	/**
+	 * Jetpack adds its unauthenticated methods to every request after the methods of a user token
+	 * request were limited, among them jetpack.disconnectBlog, which the user token of an inactive
+	 * account would otherwise reach. The limit is applied to them as well. The methods of an
+	 * active account's user token, and of a request without a user token, are as Jetpack
+	 * registers them.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_xmlrpc_methods_added_to_every_request_are_limited_for_inactive_user_token() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$sso = $this->jetpack_sso_stand_in();
+
+		$this->assertSame( [ 'jetpack.userDisconnect' ], array_keys( $this->jetpack_xmlrpc_server_methods( $sso, get_userdata( $this->user_id ) ) ), 'jetpack.disconnectBlog is among the methods of the inactive account\'s user token.' );
+
+		$active_user_id = $this->factory->user->create();
+		update_user_meta( $active_user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		$method_names = array_merge( array_keys( $this->jetpack_xmlrpc_methods( $sso ) ), self::JETPACK_UNAUTHENTICATED_XMLRPC_METHODS );
+
+		$this->assertSame( $method_names, array_keys( $this->jetpack_xmlrpc_server_methods( $sso, get_userdata( $active_user_id ) ) ), 'The methods of an active account\'s user token were limited.' );
+		$this->assertSame( $method_names, array_keys( $this->jetpack_xmlrpc_server_methods( $sso ) ), 'The methods of a request without a user token were limited.' );
+
+		wp_delete_user( $active_user_id );
+	}
+
+	/**
 	 * A stand-in for Jetpack's SSO class, whose jetpack.userDisconnect method is the one
 	 * WordPress.com calls to unlink an account: it finds the account by its WordPress.com user ID
 	 * and acts on the account wp_set_current_user() returns, recording that account instead of
@@ -2070,6 +2207,30 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			[],
 			$user
 		);
+	}
+
+	/**
+	 * The methods Jetpack's XML-RPC server dispatches, built as Jetpack builds them: the methods
+	 * of a user token request pass through jetpack_xmlrpc_methods first, then the methods of every
+	 * request pass through jetpack_xmlrpc_unauthenticated_methods, where Jetpack adds the methods
+	 * that need no user token, among them jetpack.disconnectBlog.
+	 *
+	 * @param object           $sso  The stand-in for Jetpack's SSO class.
+	 * @param \WP_User|boolean $user The account Jetpack's user token authenticated, or false.
+	 * @return array<string, callable>
+	 */
+	private function jetpack_xmlrpc_server_methods( object $sso, $user = false ) {
+		$add_unauthenticated_methods = function ( array $methods ) {
+			return array_merge( $methods, array_fill_keys( self::JETPACK_UNAUTHENTICATED_XMLRPC_METHODS, '__return_true' ) );
+		};
+
+		add_filter( 'jetpack_xmlrpc_unauthenticated_methods', $add_unauthenticated_methods );
+
+		try {
+			return apply_filters( 'jetpack_xmlrpc_unauthenticated_methods', $this->jetpack_xmlrpc_methods( $sso, $user ), [], $user );
+		} finally {
+			remove_filter( 'jetpack_xmlrpc_unauthenticated_methods', $add_unauthenticated_methods );
+		}
 	}
 
 	/**
