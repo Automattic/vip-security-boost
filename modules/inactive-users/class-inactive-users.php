@@ -415,7 +415,8 @@ class Inactive_Users {
 	 *   guard and act on user 0, so the account is made the current user for the duration of the
 	 *   method only, without firing set_current_user: wp_set_current_user() then has nothing to do
 	 *   for that account, and the method gets the account it expects. The previous current user is
-	 *   restored once the method returns, whether it returned normally or threw.
+	 *   restored once the method returns, whether it returned normally or threw, unless the method
+	 *   switched to another account.
 	 * - The request was authenticated with the user token of an inactive account, which is only
 	 *   allowed to disconnect itself, see restrict_jetpack_xmlrpc_methods_for_inactive_user().
 	 *
@@ -450,7 +451,7 @@ class Inactive_Users {
 		try {
 			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
 		} finally {
-			if ( $current_user === $target ) {
+			if ( get_current_user_id() === $target->ID ) {
 				$current_user = $previous_user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the current user before returning to IXR_Server.
 			}
 		}
