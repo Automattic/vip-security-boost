@@ -41,6 +41,27 @@ class Inactive_Users {
 	 */
 	private static $checking_application_password_auth = [];
 
+	/**
+	 * Inactive user IDs whose blocked authentication was already logged in this request.
+	 *
+	 * @var array<int, bool>
+	 */
+	private static $logged_blocked_user_ids = [];
+
+	/**
+	 * Whether the current-user guard is suspended, see keep_jetpack_user_disconnect_working().
+	 *
+	 * @var bool
+	 */
+	private static $current_user_guard_suspended = false;
+
+	/**
+	 * The inactive user the suspended guard left as current, see keep_jetpack_user_disconnect_working().
+	 *
+	 * @var int|null
+	 */
+	private static $inactive_user_id_left_current;
+
 	public static function init() {
 		$inactive_user_configs = Configs::get_module_configs( 'inactive-users' );
 
@@ -88,6 +109,10 @@ class Inactive_Users {
 
 		if ( self::is_block_action_enabled() ) {
 			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 20, 1 );
+			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
+			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MIN );
+			add_action( 'jetpack_sso_handle_login', [ __CLASS__, 'block_jetpack_sso_login_of_inactive_user' ], PHP_INT_MIN );
+			add_filter( 'jetpack_xmlrpc_methods', [ __CLASS__, 'keep_jetpack_user_disconnect_working' ], 20 );
 			add_filter( 'wp_is_application_passwords_available_for_user', [ __CLASS__, 'maybe_block_inactive_user_on_app_password_auth' ], PHP_INT_MAX, 2 );
 			add_filter( 'rest_authentication_errors', [ __CLASS__, 'maybe_return_error_on_rest_auth' ], PHP_INT_MAX, 1 );
 
@@ -200,6 +225,164 @@ class Inactive_Users {
 	}
 
 	/**
+	 * Reject an inactive account once WordPress has resolved the request user.
+	 *
+	 * WordPress reports only the resolved user ID, not the credential that produced it. Even a
+	 * cookie validated during the resolution does not prove that the cookie authenticated the
+	 * request, because an independent authenticator may resolve the same account. The session
+	 * behind an inactive cookie is therefore not revoked here: the cookie is rejected on every
+	 * request while the account is inactive, and it may work again once the account is eligible.
+	 *
+	 * @param int|false $user_id The user ID resolved by WordPress, or false.
+	 * @return int|false The resolved user ID, or false if the account is inactive.
+	 */
+	public static function maybe_block_inactive_resolved_user( $user_id ) {
+		if ( ! $user_id || ! self::is_block_action_enabled() ) {
+			return $user_id;
+		}
+
+		// Capability filters may read the candidate user. Expose it only during
+		// the check, without firing set_current_user or setting up user globals.
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = new \WP_User( $user_id ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Provide the candidate to capability filters without publishing it.
+
+		try {
+			if ( ! self::is_considered_inactive( $user_id ) ) {
+				return $user_id;
+			}
+
+			self::log_blocked_authentication( $user_id );
+
+			// Core records the application password before the user is resolved. Without an error
+			// here, REST would treat this as an authenticated application password request made by no user.
+			if ( rest_get_authenticated_app_password() ) {
+				self::$application_password_authentication_error = self::inactive_account_authentication_error();
+			}
+
+			return false;
+		} finally {
+			$current_user = $previous_user; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restore the current user before returning to WordPress.
+		}
+	}
+
+	/**
+	 * Reject an inactive account whenever WordPress makes it the current user.
+	 *
+	 * The resolved-user filter cannot see logins that set the current user directly, without
+	 * resolving a request user first, such as the Jetpack SSO callback, and a callback hooked
+	 * after it may still resolve an inactive account. Both end in set_current_user, so the
+	 * account is dropped there and left signed out. The session token is not revoked; see
+	 * maybe_block_inactive_resolved_user() for why.
+	 *
+	 * The callback runs before the other observers of the action, so that none of them acts on
+	 * the inactive identity; dropping the account runs the observers again for user 0.
+	 */
+	public static function maybe_block_inactive_current_user() {
+		$user = wp_get_current_user();
+
+		if ( ! self::is_block_action_enabled() || ! $user->exists() || ! self::is_considered_inactive( $user->ID ) ) {
+			return;
+		}
+
+		if ( self::$current_user_guard_suspended ) {
+			// The suspending code drops the account itself once Jetpack is done with it.
+			self::$inactive_user_id_left_current = $user->ID;
+			return;
+		}
+
+		self::log_blocked_authentication( $user->ID );
+
+		wp_set_current_user( 0 );
+	}
+
+	/**
+	 * Log a blocked authentication once per inactive account and request.
+	 *
+	 * One request may resolve the same inactive account more than once, for example when REST
+	 * authentication and the resolved-user filter both run.
+	 *
+	 * @param int $user_id The inactive user ID.
+	 */
+	private static function log_blocked_authentication( $user_id ) {
+		if ( isset( self::$logged_blocked_user_ids[ $user_id ] ) ) {
+			return;
+		}
+
+		self::$logged_blocked_user_ids[ $user_id ] = true;
+
+		Logger::info(
+			self::LOG_FEATURE_NAME,
+			'User ' . get_userdata( $user_id )->user_login . ' is flagged as inactive, authentication was blocked.'
+		);
+	}
+
+	/**
+	 * Reject the Jetpack SSO login of an inactive account before it signs the account in.
+	 *
+	 * The SSO callback acts on the account this action passes, then sets the auth cookie, fires
+	 * wp_login and issues a JSON API authorization token before it sets the current user. The
+	 * current-user guard alone comes after all of that; the artifacts stay unusable while the
+	 * account is inactive, but they should not be created at all. The callback runs before the
+	 * other observers of the action, so that none of them acts on the inactive identity either.
+	 *
+	 * @param \WP_User|false|null $user The local account SSO is about to sign in, when it found one.
+	 */
+	public static function block_jetpack_sso_login_of_inactive_user( $user ) {
+		if ( ! $user instanceof \WP_User || ! $user->exists() || ! self::is_block_action_enabled() || ! self::is_considered_inactive( $user->ID ) ) {
+			return;
+		}
+
+		self::log_blocked_authentication( $user->ID );
+
+		wp_die(
+			wp_kses( __( '<strong>Error</strong>: Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'strong' => array() ) ),
+			'',
+			array( 'response' => 403 )
+		);
+	}
+
+	/**
+	 * Keep Jetpack's XML-RPC user disconnect working for inactive accounts.
+	 *
+	 * WordPress.com calls jetpack.userDisconnect to unlink an account from the site, which is also
+	 * how an inactive account gets disconnected. Jetpack's method sets the account as the current
+	 * user and acts on the value wp_set_current_user() returns, so the current-user guard would
+	 * turn the target into user 0 and nothing would be disconnected. The guard is suspended for
+	 * that method only; the account is dropped again once Jetpack is done with it.
+	 *
+	 * @param array<string, callable> $methods The Jetpack XML-RPC methods.
+	 * @return array<string, callable>
+	 */
+	public static function keep_jetpack_user_disconnect_working( $methods ) {
+		if ( ! isset( $methods['jetpack.userDisconnect'] ) ) {
+			return $methods;
+		}
+
+		$disconnect_user = $methods['jetpack.userDisconnect'];
+
+		$methods['jetpack.userDisconnect'] = static function ( ...$args ) use ( $disconnect_user ) {
+			$previous_user_id = get_current_user_id();
+
+			self::$current_user_guard_suspended = true;
+
+			try {
+				return $disconnect_user( ...$args );
+			} finally {
+				self::$current_user_guard_suspended = false;
+
+				if ( null !== self::$inactive_user_id_left_current ) {
+					self::$inactive_user_id_left_current = null;
+
+					wp_set_current_user( $previous_user_id );
+				}
+			}
+		};
+
+		return $methods;
+	}
+
+	/**
 	 * Return error on REST authentication, active only when BLOCK mode is enabled
 	 *
 	 * @param \WP_Error|true|null $status The authentication status from the rest_authentication_errors filter.
@@ -213,10 +396,19 @@ class Inactive_Users {
 		// The app password check ran while the current user was still being resolved, so it
 		// couldn't see a capability that only a filter grants. The user is resolved by now.
 		if ( ! is_wp_error( $status ) && rest_get_authenticated_app_password() && self::is_considered_inactive( get_current_user_id() ) ) {
-			return new \WP_Error( 'inactive_account', __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'status' => 403 ) );
+			return self::inactive_account_authentication_error();
 		}
 
 		return $status;
+	}
+
+	/**
+	 * The 403 returned to REST requests and application password authentication of an inactive account.
+	 *
+	 * @return \WP_Error
+	 */
+	private static function inactive_account_authentication_error() {
+		return new \WP_Error( 'inactive_account', __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'status' => 403 ) );
 	}
 
 	/**
@@ -246,7 +438,7 @@ class Inactive_Users {
 
 		try {
 			if ( self::is_considered_inactive( $user->ID ) ) {
-				self::$application_password_authentication_error = new \WP_Error( 'inactive_account', __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'status' => 403 ) );
+				self::$application_password_authentication_error = self::inactive_account_authentication_error();
 
 				return false;
 			}
