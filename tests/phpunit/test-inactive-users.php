@@ -38,6 +38,8 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		// Clear the static state some tests leave on the class so it cannot leak into the next test.
 		$this->static_property( 'application_password_authentication_error' )->setValue( null, null );
 		$this->static_property( 'logged_blocked_user_ids' )->setValue( null, [] );
+		$this->static_property( 'current_user_guard_suspended' )->setValue( null, false );
+		$this->static_property( 'inactive_user_id_left_current' )->setValue( null, null );
 
 		wp_delete_user( $this->user_id );
 		parent::tearDown();
@@ -1643,6 +1645,166 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$entries = Testable_Logger::get_entries();
 		$this->assertCount( 1, $entries );
 		$this->assertStringContainsString( 'flagged as inactive, authentication was blocked', $entries[0]['message'] );
+	}
+
+	/**
+	 * The Jetpack SSO callback signs its account in without resolving a request user first, and
+	 * sets the current user only after the session cookie, wp_login and a JSON API authorization
+	 * token. The login of an inactive account is rejected at the start of the callback instead,
+	 * before any other observer of the action acts on the account.
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_sso_login_of_inactive_user_is_rejected_before_other_observers_run() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$observed_user_ids = [];
+		add_action( 'jetpack_sso_handle_login', static function ( $user ) use ( &$observed_user_ids ) {
+			$observed_user_ids[] = $user->ID;
+		} );
+
+		$user = get_userdata( $this->user_id );
+
+		try {
+			// What the SSO callback does once its action returns: the session is created and the
+			// account is signed in.
+			do_action( 'jetpack_sso_handle_login', $user, (object) [ 'two_step_enabled' => false ] );
+			do_action( 'wp_login', $user->user_login, $user );
+			wp_set_current_user( $this->user_id );
+
+			$this->fail( 'The SSO login of an inactive account was not rejected.' );
+		} catch ( WPDieException $e ) {
+			$this->assertStringContainsString( 'flagged as inactive', $e->getMessage() );
+			$this->assertSame( 403, $e->getCode() );
+		}
+
+		$this->assertSame( [], $observed_user_ids, 'An observer acted on the inactive account before its login was rejected.' );
+		$this->assertSame( 0, wp_get_current_user()->ID );
+	}
+
+	/**
+	 * The SSO login of an active account proceeds as it does without this module.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_sso_login_of_active_user_proceeds() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		$observed_user_ids = [];
+		$observer          = static function ( $user ) use ( &$observed_user_ids ) {
+			$observed_user_ids[] = $user->ID;
+		};
+		add_action( 'jetpack_sso_handle_login', $observer );
+
+		$user = get_userdata( $this->user_id );
+		do_action( 'jetpack_sso_handle_login', $user, (object) [ 'two_step_enabled' => false ] );
+		wp_set_current_user( $this->user_id );
+
+		remove_action( 'jetpack_sso_handle_login', $observer );
+
+		$this->assertSame( array( $this->user_id ), $observed_user_ids );
+		$this->assertSame( $this->user_id, wp_get_current_user()->ID );
+	}
+
+	/**
+	 * WordPress.com disconnects an account through Jetpack's XML-RPC method, which sets the account
+	 * as the current user and acts on what wp_set_current_user() returns. An inactive account must
+	 * still be disconnected, and must not stay signed in once the method is done.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_user_disconnect_still_disconnects_inactive_user() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$disconnected_user_id = null;
+		$methods              = $this->jetpack_user_disconnect_methods( $disconnected_user_id );
+
+		$this->assertTrue( $methods['jetpack.userDisconnect']( 123 ) );
+		$this->assertSame( $this->user_id, $disconnected_user_id, 'The method acted on user 0 instead of the inactive account.' );
+		$this->assertSame( 0, wp_get_current_user()->ID, 'The inactive account stayed signed in after the disconnect.' );
+		$this->assertFalse( $this->static_property( 'current_user_guard_suspended' )->getValue( null ) );
+		$this->assertNull( $this->static_property( 'inactive_user_id_left_current' )->getValue( null ) );
+	}
+
+	/**
+	 * The disconnect of an active account is untouched: the method acts on the account, which
+	 * Jetpack leaves as the current user, as it does without this module.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_user_disconnect_of_active_user_is_unchanged() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		$disconnected_user_id = null;
+		$methods              = $this->jetpack_user_disconnect_methods( $disconnected_user_id );
+
+		$this->assertTrue( $methods['jetpack.userDisconnect']( 123 ) );
+		$this->assertSame( $this->user_id, $disconnected_user_id );
+		$this->assertSame( $this->user_id, wp_get_current_user()->ID );
+	}
+
+	/**
+	 * When the disconnect method fails, the suspension of the current-user guard ends with it, so
+	 * that the inactive account is not left signed in for the rest of the request.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_user_disconnect_resets_guard_when_method_fails() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		add_filter( 'jetpack_xmlrpc_methods', function ( $methods ) {
+			$methods['jetpack.userDisconnect'] = function () {
+				wp_set_current_user( $this->user_id );
+
+				throw new RuntimeException( 'WordPress.com is unreachable.' );
+			};
+
+			return $methods;
+		} );
+		$methods = apply_filters( 'jetpack_xmlrpc_methods', [] );
+
+		try {
+			$methods['jetpack.userDisconnect']( 123 );
+			$this->fail( 'The failure of the disconnect method was swallowed.' );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'WordPress.com is unreachable.', $e->getMessage() );
+		}
+
+		$this->assertFalse( $this->static_property( 'current_user_guard_suspended' )->getValue( null ) );
+		$this->assertSame( 0, wp_get_current_user()->ID, 'The inactive account stayed signed in after the failed disconnect.' );
+	}
+
+	/**
+	 * Jetpack's XML-RPC methods with a stand-in for jetpack.userDisconnect that acts on the account
+	 * wp_set_current_user() returns, as Jetpack's method does. The stand-in records that account
+	 * in $disconnected_user_id.
+	 *
+	 * @param int|null $disconnected_user_id Set by the stand-in method.
+	 * @return array<string, callable>
+	 */
+	private function jetpack_user_disconnect_methods( &$disconnected_user_id ) {
+		add_filter( 'jetpack_xmlrpc_methods', function ( $methods ) use ( &$disconnected_user_id ) {
+			$methods['jetpack.userDisconnect'] = function () use ( &$disconnected_user_id ) {
+				$user                 = wp_set_current_user( $this->user_id );
+				$disconnected_user_id = $user->ID;
+
+				return true;
+			};
+
+			return $methods;
+		} );
+
+		return apply_filters( 'jetpack_xmlrpc_methods', [] );
 	}
 
 	/**

@@ -48,6 +48,20 @@ class Inactive_Users {
 	 */
 	private static $logged_blocked_user_ids = [];
 
+	/**
+	 * Whether the current-user guard is suspended, see keep_jetpack_user_disconnect_working().
+	 *
+	 * @var bool
+	 */
+	private static $current_user_guard_suspended = false;
+
+	/**
+	 * The inactive user the suspended guard left as current, see keep_jetpack_user_disconnect_working().
+	 *
+	 * @var int|null
+	 */
+	private static $inactive_user_id_left_current;
+
 	public static function init() {
 		$inactive_user_configs = Configs::get_module_configs( 'inactive-users' );
 
@@ -97,6 +111,8 @@ class Inactive_Users {
 			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 20, 1 );
 			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
 			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MIN );
+			add_action( 'jetpack_sso_handle_login', [ __CLASS__, 'block_jetpack_sso_login_of_inactive_user' ], PHP_INT_MIN );
+			add_filter( 'jetpack_xmlrpc_methods', [ __CLASS__, 'keep_jetpack_user_disconnect_working' ], 20 );
 			add_filter( 'wp_is_application_passwords_available_for_user', [ __CLASS__, 'maybe_block_inactive_user_on_app_password_auth' ], PHP_INT_MAX, 2 );
 			add_filter( 'rest_authentication_errors', [ __CLASS__, 'maybe_return_error_on_rest_auth' ], PHP_INT_MAX, 1 );
 
@@ -269,6 +285,12 @@ class Inactive_Users {
 			return;
 		}
 
+		if ( self::$current_user_guard_suspended ) {
+			// The suspending code drops the account itself once Jetpack is done with it.
+			self::$inactive_user_id_left_current = $user->ID;
+			return;
+		}
+
 		self::log_blocked_authentication( $user->ID );
 
 		wp_set_current_user( 0 );
@@ -293,6 +315,71 @@ class Inactive_Users {
 			self::LOG_FEATURE_NAME,
 			'User ' . get_userdata( $user_id )->user_login . ' is flagged as inactive, authentication was blocked.'
 		);
+	}
+
+	/**
+	 * Reject the Jetpack SSO login of an inactive account before it signs the account in.
+	 *
+	 * The SSO callback acts on the account this action passes, then sets the auth cookie, fires
+	 * wp_login and issues a JSON API authorization token before it sets the current user. The
+	 * current-user guard alone comes after all of that; the artifacts stay unusable while the
+	 * account is inactive, but they should not be created at all. The callback runs before the
+	 * other observers of the action, so that none of them acts on the inactive identity either.
+	 *
+	 * @param \WP_User|false|null $user The local account SSO is about to sign in, when it found one.
+	 */
+	public static function block_jetpack_sso_login_of_inactive_user( $user ) {
+		if ( ! $user instanceof \WP_User || ! $user->exists() || ! self::is_block_action_enabled() || ! self::is_considered_inactive( $user->ID ) ) {
+			return;
+		}
+
+		self::log_blocked_authentication( $user->ID );
+
+		wp_die(
+			wp_kses( __( '<strong>Error</strong>: Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'strong' => array() ) ),
+			'',
+			array( 'response' => 403 )
+		);
+	}
+
+	/**
+	 * Keep Jetpack's XML-RPC user disconnect working for inactive accounts.
+	 *
+	 * WordPress.com calls jetpack.userDisconnect to unlink an account from the site, which is also
+	 * how an inactive account gets disconnected. Jetpack's method sets the account as the current
+	 * user and acts on the value wp_set_current_user() returns, so the current-user guard would
+	 * turn the target into user 0 and nothing would be disconnected. The guard is suspended for
+	 * that method only; the account is dropped again once Jetpack is done with it.
+	 *
+	 * @param array<string, callable> $methods The Jetpack XML-RPC methods.
+	 * @return array<string, callable>
+	 */
+	public static function keep_jetpack_user_disconnect_working( $methods ) {
+		if ( ! isset( $methods['jetpack.userDisconnect'] ) ) {
+			return $methods;
+		}
+
+		$disconnect_user = $methods['jetpack.userDisconnect'];
+
+		$methods['jetpack.userDisconnect'] = static function ( ...$args ) use ( $disconnect_user ) {
+			$previous_user_id = get_current_user_id();
+
+			self::$current_user_guard_suspended = true;
+
+			try {
+				return $disconnect_user( ...$args );
+			} finally {
+				self::$current_user_guard_suspended = false;
+
+				if ( null !== self::$inactive_user_id_left_current ) {
+					self::$inactive_user_id_left_current = null;
+
+					wp_set_current_user( $previous_user_id );
+				}
+			}
+		};
+
+		return $methods;
 	}
 
 	/**
