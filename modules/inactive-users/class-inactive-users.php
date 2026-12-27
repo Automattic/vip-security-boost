@@ -237,6 +237,8 @@ class Inactive_Users {
 		if ( $user->ID && self::is_inactive_when_current( $user ) ) {
 			self::log_blocked_authentication( $user, 'User ' . $user->user_login . ' is flagged as inactive, login was blocked.' );
 
+			self::$inactive_denied_user_ids[ $user->ID ] = true;
+
 			if ( Context::is_xmlrpc_api() ) {
 				add_filter('xmlrpc_login_error', function () {
 					return new \IXR_Error( 403, __( 'Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ) );

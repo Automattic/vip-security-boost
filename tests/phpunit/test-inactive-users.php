@@ -2173,7 +2173,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		add_action( 'jetpack_sso_handle_login', $observer, 10, 1 );
 
 		try {
-			do_action( 'jetpack_sso_handle_login', get_userdata( $user_id ) );
+			do_action( 'jetpack_sso_handle_login', get_userdata( $user_id ), (object) [ 'two_step_enabled' => false ] );
 			$this->fail( 'The SSO login of the inactive account was not rejected.' );
 		} catch ( WPDieException $e ) {
 			$this->assertSame( [], $observed_user_ids, 'The rejection must stop the SSO callback before its other observers run.' );
@@ -2216,7 +2216,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
 
 			try {
-				do_action( 'jetpack_sso_handle_login', get_userdata( $user_id ) );
+				do_action( 'jetpack_sso_handle_login', get_userdata( $user_id ), (object) [ 'two_step_enabled' => false ] );
 				$this->fail( 'The SSO login of an account denied earlier in the request was not rejected.' );
 			} catch ( WPDieException $e ) {
 				$this->assertSame( 403, $e->getCode() );
@@ -2224,6 +2224,36 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		} finally {
 			remove_filter( 'determine_current_user', $authenticator, 10 );
 			$current_user = $previous_user;
+		}
+	}
+
+	/**
+	 * A refusal made by the password login reaches the SSO login the same way: authenticate
+	 * denies the verified inactive account, and SSO must keep that denial later in the request
+	 * even if the account is eligible again by then.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_sso_login_of_account_refused_by_password_login_earlier_stays_rejected() {
+		$user_id = $this->user_id;
+		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		// Stands for the password WordPress verified: authenticate receives the account it resolved.
+		$refusal = apply_filters( 'authenticate', get_userdata( $user_id ), '', '' );
+
+		$this->assertInstanceOf( 'WP_Error', $refusal, 'The inactive account was not refused when it logged in.' );
+		$this->assertSame( 'inactive_account', $refusal->get_error_code() );
+
+		// The account is eligible again by the time of the SSO login.
+		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		try {
+			do_action( 'jetpack_sso_handle_login', get_userdata( $user_id ), (object) [ 'two_step_enabled' => false ] );
+			$this->fail( 'The SSO login of an account refused earlier in the request was not rejected.' );
+		} catch ( WPDieException $e ) {
+			$this->assertSame( 403, $e->getCode() );
 		}
 	}
 
