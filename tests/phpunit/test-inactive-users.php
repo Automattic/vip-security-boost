@@ -1827,7 +1827,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
 
 		// phpcs:disable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE -- Set and restore the request cookie fixture.
-		global $current_user;
+		global $current_user, $wp_filter;
 		$previous_user    = $current_user;
 		$previous_cookies = $_COOKIE;
 		$previous_server  = $_SERVER;
@@ -1842,20 +1842,20 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		add_action( 'wp_login', $record_login );
 
+		// The refusal is reported to wp_login_failed() with the empty username the request posted. The VIP
+		// login limiter keys its counters by that username and, depending on the mu-plugins revision, hands
+		// an empty cache key to the object cache, which reports it as incorrect usage. The limiter takes no
+		// part in the cookie fallback; its callbacks are set aside for the sign-on so that the test holds
+		// against every mu-plugins revision.
+		$login_failed_callbacks = isset( $wp_filter['wp_login_failed'] ) ? clone $wp_filter['wp_login_failed'] : null;
+
 		try {
 			$_SERVER['HTTPS'] = 'off';
-			// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders, WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___SERVER__REMOTE_ADDR__ -- Request fixture; restored in finally.
-			$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
 			// WordPress defines the cookie name at runtime; constant() keeps static analysis from looking for it.
 			$_COOKIE      = [ constant( 'AUTH_COOKIE' ) => wp_generate_auth_cookie( $this->user_id, $expiration, 'auth', $token ) ];
 			$current_user = null;
 
-			// The refusal is reported to wp_login_failed() with the empty username the request posted, and the
-			// VIP login limiter keys its per-username counter by that username. The object cache reports the
-			// resulting empty cache key as incorrect usage; the counters keyed by the request IP are not affected.
-			$this->setExpectedIncorrectUsage( 'WP_Object_Cache::add' );
-			$this->setExpectedIncorrectUsage( 'WP_Object_Cache::incr' );
-			$this->setExpectedIncorrectUsage( 'WP_Object_Cache::get' );
+			remove_all_actions( 'wp_login_failed' );
 
 			// The credentials of a wp-login.php request that posted nothing, as wp_signon() receives them.
 			$signon = wp_signon(
@@ -1871,6 +1871,12 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			$this->assertCount( 1, $sessions->get_all(), 'Signing on issued the inactive account a new session.' );
 			$this->assertSame( [], $logins, 'Signing on fired wp_login for the inactive account.' );
 		} finally {
+			if ( null === $login_failed_callbacks ) {
+				unset( $wp_filter['wp_login_failed'] );
+			} else {
+				$wp_filter['wp_login_failed'] = $login_failed_callbacks;
+			}
+
 			remove_action( 'wp_login', $record_login );
 			$current_user = $previous_user;
 			$_COOKIE      = $previous_cookies;
