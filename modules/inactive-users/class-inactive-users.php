@@ -130,7 +130,10 @@ class Inactive_Users {
 		}
 
 		if ( self::is_block_action_enabled() ) {
-			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 20, 1 );
+			// After the cookie fallback wp_signon() adds at 30: with empty credentials, wp-login.php lets a valid
+			// cookie sign its account in, and a new session is created before any current user is set. Before
+			// Two-Factor, so that its first step does not open a challenge for an inactive account either.
+			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 31, 1 );
 			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
 			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MIN );
 			add_action( 'jetpack_sso_handle_login', [ __CLASS__, 'block_jetpack_sso_login_of_inactive_user' ], PHP_INT_MIN );
@@ -403,14 +406,25 @@ class Inactive_Users {
 	 * account is inactive, but they should not be created at all. The callback runs before the
 	 * other observers of the action, so that none of them acts on the inactive identity either.
 	 *
+	 * An account already denied in this request stays denied, as the current-user guard and the
+	 * XML-RPC method restriction keep an earlier denial; the inactivity was decided then.
+	 *
 	 * @param \WP_User|false|null $user The local account SSO is about to sign in, when it found one.
 	 */
 	public static function block_jetpack_sso_login_of_inactive_user( $user ) {
-		if ( ! $user instanceof \WP_User || ! $user->exists() || ! self::is_block_action_enabled() || ! self::is_inactive_when_current( $user ) ) {
+		if ( ! $user instanceof \WP_User || ! $user->exists() || ! self::is_block_action_enabled() ) {
+			return;
+		}
+
+		$denied_earlier = isset( self::$inactive_denied_user_ids[ $user->ID ] );
+
+		if ( ! $denied_earlier && ! self::is_inactive_when_current( $user ) ) {
 			return;
 		}
 
 		self::log_blocked_authentication( $user );
+
+		self::$inactive_denied_user_ids[ $user->ID ] = true;
 
 		wp_die(
 			wp_kses( __( '<strong>Error</strong>: Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ), array( 'strong' => array() ) ),
@@ -571,11 +585,14 @@ class Inactive_Users {
 	 * The first local account linked to a WordPress.com user ID, which is the account Jetpack's
 	 * disconnect method acts on.
 	 *
+	 * A blank ID resolves to no account: WordPress drops an empty meta value from the query, which
+	 * would otherwise answer with the first linked account there is.
+	 *
 	 * @param mixed $wpcom_user_id The WordPress.com user ID named by the request.
 	 * @return \WP_User|null
 	 */
 	private static function get_user_linked_to_wpcom_account( $wpcom_user_id ) {
-		if ( ! is_scalar( $wpcom_user_id ) ) {
+		if ( ! is_scalar( $wpcom_user_id ) || '' === trim( (string) $wpcom_user_id ) ) {
 			return null;
 		}
 

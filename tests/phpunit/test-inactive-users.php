@@ -1809,6 +1809,77 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * wp-login.php signs on with the credentials its form posted. When they do not authenticate
+	 * — here the password is empty — the cookie fallback that wp_signon() adds after the
+	 * password authenticators answers with the account of a valid cookie. The refusal of an
+	 * inactive account must come after that fallback: before it, the fallback signs the account
+	 * on, and wp_signon() issues it a new session and fires wp_login before any request user is
+	 * resolved. The session behind the cookie is not revoked, see
+	 * test_cookie_session_enforces_inactivity_policy().
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_signon_cookie_fallback_does_not_sign_an_inactive_cookie_account_in() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		// phpcs:disable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE -- Set and restore the request cookie fixture.
+		global $current_user;
+		$previous_user    = $current_user;
+		$previous_cookies = $_COOKIE;
+		$previous_server  = $_SERVER;
+		$expiration       = time() + HOUR_IN_SECONDS;
+		$sessions         = WP_Session_Tokens::get_instance( $this->user_id );
+		$token            = $sessions->create( $expiration );
+		$logins           = [];
+
+		$record_login = static function ( $user_login ) use ( &$logins ) {
+			$logins[] = $user_login;
+		};
+
+		add_action( 'wp_login', $record_login );
+
+		try {
+			$_SERVER['HTTPS'] = 'off';
+			// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders, WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___SERVER__REMOTE_ADDR__ -- Request fixture; restored in finally.
+			$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+			// WordPress defines the cookie name at runtime; constant() keeps static analysis from looking for it.
+			$_COOKIE      = [ constant( 'AUTH_COOKIE' ) => wp_generate_auth_cookie( $this->user_id, $expiration, 'auth', $token ) ];
+			$current_user = null;
+
+			// The refusal is reported to wp_login_failed() with the empty username the request posted, and the
+			// VIP login limiter keys its per-username counter by that username. The object cache reports the
+			// resulting empty cache key as incorrect usage; the counters keyed by the request IP are not affected.
+			$this->setExpectedIncorrectUsage( 'WP_Object_Cache::add' );
+			$this->setExpectedIncorrectUsage( 'WP_Object_Cache::incr' );
+			$this->setExpectedIncorrectUsage( 'WP_Object_Cache::get' );
+
+			// The credentials of a wp-login.php request that posted nothing, as wp_signon() receives them.
+			$signon = wp_signon(
+				[
+					'user_login'    => '',
+					'user_password' => '',
+					'remember'      => false,
+				]
+			);
+
+			$this->assertWPError( $signon, 'The valid cookie signed the inactive account on.' );
+			$this->assertSame( 'inactive_account', $signon->get_error_code() );
+			$this->assertCount( 1, $sessions->get_all(), 'Signing on issued the inactive account a new session.' );
+			$this->assertSame( [], $logins, 'Signing on fired wp_login for the inactive account.' );
+		} finally {
+			remove_action( 'wp_login', $record_login );
+			$current_user = $previous_user;
+			$_COOKIE      = $previous_cookies;
+			$_SERVER      = $previous_server;
+		}
+		// phpcs:enable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE
+	}
+
+	/**
 	 * REST records an application password before the request user is resolved. An account that
 	 * is inactive only by the time WordPress makes it the current user — here, its last activity
 	 * dates from before the inactivity period once the resolution is over — is signed out at the
@@ -2114,6 +2185,49 @@ class InactiveUsersTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * An account that WordPress resolved and this module denied earlier in the request stays
+	 * denied when Jetpack SSO signs it in later in the same request, as the current-user guard
+	 * and the XML-RPC method restriction do, even if the account is eligible again by then.
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_sso_login_of_account_denied_earlier_in_the_request_stays_rejected() {
+		$user_id = $this->user_id;
+		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		// Stands for the authenticator that resolves the inactive account earlier in the request.
+		$authenticator = static function () use ( $user_id ) {
+			return $user_id;
+		};
+		add_filter( 'determine_current_user', $authenticator, 10 );
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID, 'The inactive account was not denied when it was resolved.' );
+
+			// The account is eligible again by the time of the SSO login.
+			update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+			try {
+				do_action( 'jetpack_sso_handle_login', get_userdata( $user_id ) );
+				$this->fail( 'The SSO login of an account denied earlier in the request was not rejected.' );
+			} catch ( WPDieException $e ) {
+				$this->assertSame( 403, $e->getCode() );
+			}
+		} finally {
+			remove_filter( 'determine_current_user', $authenticator, 10 );
+			$current_user = $previous_user;
+		}
+	}
+
+	/**
 	 * WordPress.com disconnects an account with its own Jetpack user token, through an XML-RPC
 	 * method that sets the account as the current user and acts on what wp_set_current_user()
 	 * returns. The current-user guard signs an inactive account out, so Jetpack's method would
@@ -2410,6 +2524,8 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			[ 999 ],
 			[],
 			[ [ 'wpcom_user_id' => 123 ], 1 ],
+			// An empty ID: WordPress leaves an empty meta value out of the account lookup, which then answers with the first linked account there is.
+			[ '' ],
 		];
 
 		foreach ( $unresolved_requests as $request ) {
