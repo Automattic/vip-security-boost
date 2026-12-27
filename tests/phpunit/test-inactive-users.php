@@ -50,7 +50,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		// Clear the static state some tests leave on the class so it cannot leak into the next test.
 		$this->static_property( 'application_password_authentication_error' )->setValue( null, null );
 		$this->static_property( 'logged_blocked_user_ids' )->setValue( null, [] );
-		$this->static_property( 'inactive_resolved_user_ids' )->setValue( null, [] );
+		$this->static_property( 'inactive_denied_user_ids' )->setValue( null, [] );
 		$this->static_property( 'inactive_jetpack_xmlrpc_user_id' )->setValue( null, null );
 		Jetpack_SSO_Helpers::reset_mock();
 
@@ -1428,7 +1428,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 				// A denial stands for the rest of its request. Start a new one, where the unrevoked
 				// cookie is usable again now that the account is eligible.
 				update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
-				$this->static_property( 'inactive_resolved_user_ids' )->setValue( null, [] );
+				$this->static_property( 'inactive_denied_user_ids' )->setValue( null, [] );
 				$current_user = null;
 
 				$this->assertSame( $this->user_id, wp_get_current_user()->ID );
@@ -1851,16 +1851,77 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		try {
 			$this->assertSame( 0, wp_get_current_user()->ID, 'The account inactive at its assignment stayed signed in.' );
+
+			$this->assertSame( $created[1]['uuid'], rest_get_authenticated_app_password(), 'Core must record the application password for the REST report to be checked.' );
+
+			$error = apply_filters( 'rest_authentication_errors', null );
+			$this->assertInstanceOf( 'WP_Error', $error, 'REST treats the request as made by no user rather than report the inactive account.' );
+			$this->assertSame( 'inactive_account', $error->get_error_code() );
+			$this->assertSame( 403, $error->get_error_data()['status'] );
 		} finally {
 			$current_user = $previous_user;
 		}
 
-		$this->assertSame( $created[1]['uuid'], rest_get_authenticated_app_password(), 'Core must record the application password for the REST report to be checked.' );
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
+		unset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] );
+	}
 
-		$error = apply_filters( 'rest_authentication_errors', null );
-		$this->assertInstanceOf( 'WP_Error', $error, 'REST treats the request as made by no user rather than report the inactive account.' );
-		$this->assertSame( 'inactive_account', $error->get_error_code() );
-		$this->assertSame( 403, $error->get_error_data()['status'] );
+	/**
+	 * The REST error of an account refused as inactive with its application password is for a
+	 * request made by that account. A later step of the request may sign in another, eligible
+	 * account after the refusal — Jetpack's JSON API method sets the account of its token as the
+	 * current user — and the refused account's error must not be reported for that request.
+	 *
+	 * Runs in a separate process for the same reason as test_directly_set_inactive_user_is_signed_out().
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_rest_error_of_inactive_account_is_not_reported_for_another_account_signed_in_later() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$other_user_id = $this->factory->user->create();
+		update_user_meta( $other_user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+		$created = WP_Application_Passwords::create_new_application_password( $this->user_id, array( 'name' => 'refused-later' ) );
+		$this->assertNotWPError( $created );
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
+		$_SERVER['PHP_AUTH_USER'] = get_userdata( $this->user_id )->user_login;
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
+		$_SERVER['PHP_AUTH_PW'] = $created[0];
+
+		add_filter( 'wp_is_application_passwords_available', '__return_true' );
+		add_filter( 'application_password_is_api_request', '__return_true' );
+
+		// Runs after the module's own callback at the same priority, and makes the account inactive
+		// only once the resolution allowed it.
+		add_filter(
+			'determine_current_user',
+			function ( $user_id ) {
+				update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+
+				return $user_id;
+			},
+			PHP_INT_MAX
+		);
+
+		global $current_user;
+		$previous_user = $current_user;
+		$current_user  = null;
+
+		try {
+			$this->assertSame( 0, wp_get_current_user()->ID, 'The account inactive at its assignment was not signed out.' );
+
+			$this->assertSame( $created[1]['uuid'], rest_get_authenticated_app_password(), 'Core must record the refused account\'s application password.' );
+
+			$this->assertSame( $other_user_id, wp_set_current_user( $other_user_id )->ID, 'The other account was not signed in.' );
+
+			$status = apply_filters( 'rest_authentication_errors', null );
+			$this->assertSame( true, $status, 'The request of the account signed in later is reported as the refused account\'s.' );
+		} finally {
+			$current_user = $previous_user;
+		}
 
 		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.BasicAuthentication -- Simulating a Basic auth request.
 		unset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] );
@@ -2431,6 +2492,70 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$this->assertSame( $method_names, array_keys( $this->jetpack_xmlrpc_server_methods( $sso ) ), 'The methods of a request without a user token were limited.' );
 
 		wp_delete_user( $active_user_id );
+	}
+
+	/**
+	 * Jetpack sets the account of a user token as the current user before building the method list.
+	 * An account that the current-user guard denied there, but that a new inactivity check finds
+	 * eligible, must not get the full method list: the denial made earlier in the request stands.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_xmlrpc_methods_stay_limited_for_account_denied_when_jetpack_set_it_current() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		$sso = $this->jetpack_sso_stand_in();
+
+		global $current_user;
+		$previous_user = $current_user;
+
+		try {
+			$this->assertSame( 0, wp_set_current_user( $this->user_id )->ID, 'The inactive account was not signed out when Jetpack set it current.' );
+
+			// The account becomes eligible after the guard denied it.
+			update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, time() );
+
+			$this->assertSame( [ 'jetpack.userDisconnect' ], array_keys( $this->jetpack_xmlrpc_server_methods( $sso, get_userdata( $this->user_id ) ) ), 'jetpack.disconnectBlog is among the methods of the account denied earlier.' );
+		} finally {
+			$current_user = $previous_user;
+		}
+	}
+
+	/**
+	 * IXR_Server hands a method one argument: the request's single parameter, or the array of its
+	 * parameters otherwise. Jetpack's disconnect method declares that argument, and must receive
+	 * it the same way when the disconnect is left to it.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_disconnect_left_to_jetpack_receives_the_ixr_argument_as_is() {
+		$recorder = new class() {
+			/**
+			 * The arguments of each call, in order.
+			 *
+			 * @var array<int, array<int, mixed>>
+			 */
+			public $calls = [];
+
+			/**
+			 * Records the arguments instead of disconnecting anything.
+			 */
+			public function xmlrpc_user_disconnect() {
+				$this->calls[] = func_get_args();
+			}
+		};
+
+		$methods = $this->jetpack_xmlrpc_methods( $recorder, get_userdata( $this->user_id ) );
+		$this->assertArrayHasKey( 'jetpack.userDisconnect', $methods, 'The module did not take charge of the disconnect.' );
+
+		$server = new IXR_Server( $methods, false, true );
+		$server->call( 'jetpack.userDisconnect', [ 123 ] );
+		$server->call( 'jetpack.userDisconnect', [] );
+
+		$this->assertSame( [ [ 123 ], [ [] ] ], $recorder->calls, 'Jetpack\'s method did not receive the argument IXR_Server passes.' );
 	}
 
 	/**

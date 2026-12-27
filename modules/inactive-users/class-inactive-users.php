@@ -50,13 +50,16 @@ class Inactive_Users {
 	private static $logged_blocked_user_ids = [];
 
 	/**
-	 * Inactive user IDs denied while being resolved as the current user, see
-	 * maybe_block_inactive_resolved_user(). The denial is applied when the account is set as the
-	 * current user, whatever an inactivity check made moments later returns.
+	 * Inactive user IDs denied in the request while being resolved as the current user, see
+	 * maybe_block_inactive_resolved_user(), or while being set as the current user, see
+	 * maybe_block_inactive_current_user(). A denial stands for the rest of the request: it is
+	 * applied again whenever the account is set as the current user, and limits the Jetpack
+	 * XML-RPC methods of the account's user token, whatever an inactivity check made later
+	 * returns.
 	 *
 	 * @var array<int, bool>
 	 */
-	private static $inactive_resolved_user_ids = [];
+	private static $inactive_denied_user_ids = [];
 
 	/**
 	 * Jetpack's own jetpack.userDisconnect method, see keep_jetpack_user_disconnect_working().
@@ -275,7 +278,7 @@ class Inactive_Users {
 
 		self::log_blocked_authentication( $user );
 
-		self::$inactive_resolved_user_ids[ $user->ID ] = true;
+		self::$inactive_denied_user_ids[ $user->ID ] = true;
 
 		// Core records the application password before the user is resolved. Without an error
 		// here, REST would treat this as an authenticated application password request made by no user.
@@ -323,7 +326,8 @@ class Inactive_Users {
 	 * An account denied while the request user was resolved stays denied for the rest of the
 	 * request. The inactivity of an account depends on filters that read the request, and the
 	 * account state itself may change while the request runs; neither should let an account that
-	 * was denied as inactive be set as the current user moments later.
+	 * was denied as inactive be set as the current user moments later. A denial made here stands
+	 * in the same way.
 	 */
 	public static function maybe_block_inactive_current_user() {
 		$user = wp_get_current_user();
@@ -332,13 +336,15 @@ class Inactive_Users {
 			return;
 		}
 
-		$denied_when_resolved = isset( self::$inactive_resolved_user_ids[ $user->ID ] );
+		$denied_earlier = isset( self::$inactive_denied_user_ids[ $user->ID ] );
 
-		if ( ! $denied_when_resolved && ! self::is_considered_inactive( $user->ID ) ) {
+		if ( ! $denied_earlier && ! self::is_considered_inactive( $user->ID ) ) {
 			return;
 		}
 
 		self::log_blocked_authentication( $user );
+
+		self::$inactive_denied_user_ids[ $user->ID ] = true;
 
 		// Core records the application password before the request user is resolved, and the
 		// account may become inactive between that resolution and its assignment; see
@@ -446,13 +452,24 @@ class Inactive_Users {
 	 * WordPress.com needs to unlink the account; disconnect_jetpack_user() limits that method to
 	 * the authenticated account itself.
 	 *
+	 * Jetpack sets the account of the token as the current user before building the method
+	 * list, so the current-user guard may have signed it out already. An account denied earlier
+	 * in the request is limited here as well, whatever a new inactivity check returns: the
+	 * denial stands for the rest of the request, see maybe_block_inactive_current_user().
+	 *
 	 * @param array<string, callable> $methods       The Jetpack XML-RPC methods.
 	 * @param array<string, callable> $core_methods  The WordPress XML-RPC methods; not limited here.
 	 * @param \WP_User|false          $user          The account Jetpack's user token authenticated.
 	 * @return array<string, callable>
 	 */
 	public static function restrict_jetpack_xmlrpc_methods_for_inactive_user( $methods, $core_methods, $user ) {
-		if ( ! $user instanceof \WP_User || ! $user->exists() || ! self::is_block_action_enabled() || ! self::is_inactive_when_current( $user ) ) {
+		if ( ! $user instanceof \WP_User || ! $user->exists() || ! self::is_block_action_enabled() ) {
+			return $methods;
+		}
+
+		$denied_earlier = isset( self::$inactive_denied_user_ids[ $user->ID ] );
+
+		if ( ! $denied_earlier && ! self::is_inactive_when_current( $user ) ) {
 			return $methods;
 		}
 
@@ -519,12 +536,12 @@ class Inactive_Users {
 
 		if ( null === $target ) {
 			// Jetpack's method answers for an account the site does not know.
-			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
+			return call_user_func( self::$jetpack_user_disconnect_method, $args );
 		}
 
 		if ( null === $inactive_caller_id && ! ( self::is_block_action_enabled() && self::is_inactive_when_current( $target ) ) ) {
 			// Jetpack's method answers for an active account.
-			return call_user_func_array( self::$jetpack_user_disconnect_method, $parameters );
+			return call_user_func( self::$jetpack_user_disconnect_method, $args );
 		}
 
 		return self::disconnect_inactive_jetpack_account( $target );
@@ -580,7 +597,10 @@ class Inactive_Users {
 	 * @return \WP_Error|true|null
 	 */
 	public static function maybe_return_error_on_rest_auth( $status ) {
-		if ( is_wp_error( self::$application_password_authentication_error ) ) {
+		// The error is for the account whose application password was refused. A later authenticator
+		// may have signed in another account, which makes the request that account's: only a request
+		// that ended with nobody signed in is reported as the refused account's.
+		if ( is_wp_error( self::$application_password_authentication_error ) && 0 === get_current_user_id() ) {
 			return self::$application_password_authentication_error;
 		}
 
