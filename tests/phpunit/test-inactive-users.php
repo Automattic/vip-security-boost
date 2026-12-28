@@ -142,6 +142,12 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$this->assertTrue( $ignore_until > time() );
 	}
 
+	/**
+	 * Use the BLOCK fixture without inheriting another test's config constant.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
 	public function test_block_mode_initializes_grace_period_for_existing_administrator() {
 		delete_option( Inactive_Users::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY );
 		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY );
