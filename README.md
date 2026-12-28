@@ -107,6 +107,10 @@ To automatically fix many of the reported violations, run:
 composer format
 ```
 
+## Inactive Users compatibility
+
+In BLOCK mode, Jetpack Sync may report no role for an inactive account when a web request changes that account’s role. Jetpack reads the role by temporarily switching the current user, and the inactivity guard clears that identity. The local role change is unaffected. This limitation does not change when an inactive account can sign in.
+
 ## Support
 
 If you need help with anything, VIP's support team is [just a ticket away](https://wpvip.com/accessing-vip-support/).
