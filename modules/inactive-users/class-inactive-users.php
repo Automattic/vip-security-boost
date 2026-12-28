@@ -326,7 +326,7 @@ class Inactive_Users {
 	 * session token is not revoked; see maybe_block_inactive_resolved_user() for why.
 	 *
 	 * The callback runs before the other observers of the action, so that none of them acts on
-	 * the inactive identity; dropping the account runs the observers again for user 0.
+	 * the inactive identity; the same action continues with user 0.
 	 *
 	 * An account denied while the request user was resolved stays denied for the rest of the
 	 * request. The inactivity of an account depends on filters that read the request, and the
@@ -358,7 +358,9 @@ class Inactive_Users {
 			self::$application_password_authentication_error = self::inactive_account_authentication_error();
 		}
 
-		wp_set_current_user( 0 );
+		// Reset the same state as wp_set_current_user() without dispatching this action again.
+		$GLOBALS['current_user'] = new \WP_User( 0 ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Avoid re-entering set_current_user.
+		setup_userdata( 0 );
 	}
 
 	/**
@@ -573,12 +575,14 @@ class Inactive_Users {
 	 * Jetpack's method from disconnecting a different account.
 	 *
 	 * @param \WP_User $account The account to disconnect.
-	 * @return true
+	 * @return true|\IXR_Error
 	 */
 	private static function disconnect_inactive_jetpack_account( $account ) {
 		update_user_meta( $account->ID, 'jetpack_force_logout', '1' );
 
-		Jetpack_SSO_Helpers::delete_connection_for_user( $account->ID );
+		if ( false === Jetpack_SSO_Helpers::delete_connection_for_user( $account->ID ) ) {
+			return new \IXR_Error( 502, __( 'Could not disconnect your WordPress.com account. Please try again.', 'wpvip' ) );
+		}
 
 		return true;
 	}
@@ -602,7 +606,7 @@ class Inactive_Users {
 			array(
 				'number'     => 1,
 				'meta_key'   => 'wpcom_user_id',
-				'meta_value' => $wpcom_user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Jetpack links accounts through this meta key.
+				'meta_value' => (int) $wpcom_user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match Jetpack's integer lookup.
 			)
 		);
 

@@ -1415,10 +1415,8 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			$expected_id  = $blocked ? 0 : $this->user_id;
 
 			$this->assertSame( $expected_id, wp_get_current_user()->ID );
-			// Dropping the account runs the observers for user 0, and the assignment that was
-			// interrupted then runs its remaining observers again, for user 0 as well. The account
-			// itself is never published.
-			$this->assertSame( $blocked ? [ 0, 0 ] : [ $expected_id ], $published_user_ids );
+			// Observers run once and see the anonymous user when the account is blocked.
+			$this->assertSame( [ $expected_id ], $published_user_ids );
 			$this->assertTrue( $sessions->verify( $token ) );
 			$this->assertTrue( $sessions->verify( $other_token ) );
 
@@ -1594,8 +1592,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		remove_action( 'set_current_user', $observer );
 
-		$this->assertNotContains( $this->user_id, $observed_user_ids, 'An observer saw the inactive account before it was dropped.' );
-		$this->assertContains( 0, $observed_user_ids, 'The observer did not run.' );
+		$this->assertSame( [ 0 ], $observed_user_ids, 'The observer should run once and see only user 0.' );
 		$this->assertSame( 0, wp_get_current_user()->ID );
 	}
 
@@ -2532,8 +2529,36 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$this->assertSame( [], $sso->disconnected_user_ids, 'The inactive account disconnected another account through Jetpack\'s method.' );
 		$this->assertSame( '', get_user_meta( $other_user_id, 'jetpack_force_logout', true ) );
 
+		// Jetpack resolves this string to the same WordPress.com ID as the integer 123.
+		$this->assertTrue( $server->call( 'jetpack.userDisconnect', [ '00123' ] ) );
+		$this->assertSame( '', get_user_meta( $this->user_id, 'wpcom_user_id', true ), 'The inactive account could not disconnect itself.' );
+	}
+
+	/**
+	 * A failed WordPress.com disconnect is reported to the caller and leaves the link intact.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_jetpack_xmlrpc_inactive_user_disconnect_reports_removal_failure() {
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+		Jetpack_SSO_Helpers::$disconnect_fails = true;
+
+		$sso     = $this->jetpack_sso_stand_in();
+		$methods = $this->jetpack_xmlrpc_methods( $sso, get_userdata( $this->user_id ) );
+		$server  = new IXR_Server( $methods, false, true );
+
+		$error = $server->call( 'jetpack.userDisconnect', [ 123 ] );
+
+		$this->assertInstanceOf( IXR_Error::class, $error );
+		$this->assertSame( 502, $error->code );
+		$this->assertSame( '123', get_user_meta( $this->user_id, 'wpcom_user_id', true ) );
+
+		Jetpack_SSO_Helpers::$disconnect_fails = false;
+
 		$this->assertTrue( $server->call( 'jetpack.userDisconnect', [ 123 ] ) );
-		$this->assertSame( [ $this->user_id ], Jetpack_SSO_Helpers::$disconnected_user_ids, 'The inactive account could not disconnect itself.' );
+		$this->assertSame( '', get_user_meta( $this->user_id, 'wpcom_user_id', true ) );
 	}
 
 	/**
@@ -2736,7 +2761,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 				$users = get_users( [
 					'number'     => 1,
 					'meta_key'   => 'wpcom_user_id',
-					'meta_value' => $user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Jetpack links accounts through this meta key.
+					'meta_value' => (int) $user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Jetpack links accounts through this meta key.
 				] );
 
 				if ( ! $users ) {
