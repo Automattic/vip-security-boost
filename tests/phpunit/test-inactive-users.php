@@ -2761,7 +2761,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 				$users = get_users( [
 					'number'     => 1,
 					'meta_key'   => 'wpcom_user_id',
-					'meta_value' => (int) $user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Jetpack links accounts through this meta key.
+					'meta_value' => (string) (int) $user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Jetpack links accounts through this meta key.
 				] );
 
 				if ( ! $users ) {

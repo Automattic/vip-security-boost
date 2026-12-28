@@ -606,7 +606,7 @@ class Inactive_Users {
 			array(
 				'number'     => 1,
 				'meta_key'   => 'wpcom_user_id',
-				'meta_value' => (int) $wpcom_user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match Jetpack's integer lookup.
+				'meta_value' => (string) (int) $wpcom_user_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Match Jetpack's integer lookup.
 			)
 		);
 
