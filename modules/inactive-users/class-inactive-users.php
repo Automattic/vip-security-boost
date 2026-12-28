@@ -87,7 +87,6 @@ class Inactive_Users {
 	public static function init() {
 		$inactive_user_configs = Configs::get_module_configs( 'inactive-users' );
 
-		self::$release_date                   = get_option( self::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY );
 		self::$mode                           = $inactive_user_configs['mode'] ?? 'REPORT';
 		self::$considered_inactive_after_days = $inactive_user_configs['considered_inactive_after_days'] ?? 90;
 		self::$elevated_roles                 = $inactive_user_configs['roles'] ?? [ 'administrator' ];
@@ -98,7 +97,15 @@ class Inactive_Users {
 
 		add_action( 'set_current_user', [ __CLASS__, 'record_activity' ], 30 );
 
-		add_action( 'admin_init', [ __CLASS__, 'register_release_date' ] );
+		if ( self::is_block_action_enabled() ) {
+			// Establish the grace period before authentication can deny users without activity metadata.
+			self::register_release_date();
+		} else {
+			add_action( 'admin_init', [ __CLASS__, 'register_release_date' ] );
+		}
+
+		self::$release_date = get_option( self::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY );
+
 		add_action( 'admin_init', [ __CLASS__, 'maybe_fix_found_users_query' ] );
 
 		// skipping inactivity checks for new users
@@ -133,7 +140,7 @@ class Inactive_Users {
 			// After the cookie fallback wp_signon() adds at 30: with empty credentials, wp-login.php lets a valid
 			// cookie sign its account in, and a new session is created before any current user is set. Before
 			// Two-Factor, so that its first step does not open a challenge for an inactive account either.
-			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 31, 1 );
+			add_filter( 'authenticate', [ __CLASS__, 'maybe_block_inactive_user_on_authenticate' ], 31, 3 );
 			add_filter( 'determine_current_user', [ __CLASS__, 'maybe_block_inactive_resolved_user' ], PHP_INT_MAX );
 			add_action( 'set_current_user', [ __CLASS__, 'maybe_block_inactive_current_user' ], PHP_INT_MIN );
 			add_action( 'jetpack_sso_handle_login', [ __CLASS__, 'block_jetpack_sso_login_of_inactive_user' ], PHP_INT_MIN );
@@ -218,7 +225,7 @@ class Inactive_Users {
 	/**
 	 * Block inactive users on authenticate, active only when BLOCK mode is enabled
 	 */
-	public static function maybe_block_inactive_user_on_authenticate( $user ) {
+	public static function maybe_block_inactive_user_on_authenticate( $user, $username = null, $password = null ) {
 		if ( is_wp_error( $user ) ) {
 			// checking if we have an application password error and if so add an error filter.
 			if ( Context::is_xmlrpc_api() && is_wp_error( self::$application_password_authentication_error ) ) {
@@ -245,7 +252,10 @@ class Inactive_Users {
 				});
 			}
 
-			return new \WP_Error( 'inactive_account', __( '<strong>Error</strong>: Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ) );
+			// Core skips wp_login_failed for empty_username. A cookie fallback is not a password attempt.
+			$error_code = '' === $username && '' === $password ? 'empty_username' : 'inactive_account';
+
+			return new \WP_Error( $error_code, __( '<strong>Error</strong>: Your account has been flagged as inactive. Please contact your site Administrator.', 'wpvip' ) );
 		}
 
 		return $user;
@@ -317,7 +327,10 @@ class Inactive_Users {
 	}
 
 	/**
-	 * Reject an inactive account whenever WordPress makes it the current user.
+	 * Reject an inactive account when WordPress makes it the current user in a web request.
+	 *
+	 * WP-CLI and cron also use this action to switch to a local identity for background work.
+	 * Do not treat those switches as logins, but still enforce a denial already made by an authenticator.
 	 *
 	 * The resolved-user filter leaves the inactive account in place for the remaining
 	 * determine_current_user callbacks, and logins that set the current user directly, without
@@ -342,6 +355,10 @@ class Inactive_Users {
 		}
 
 		$denied_earlier = isset( self::$inactive_denied_user_ids[ $user->ID ] );
+
+		if ( ! $denied_earlier && ( ( defined( 'WP_CLI' ) && WP_CLI ) || wp_doing_cron() ) ) {
+			return;
+		}
 
 		if ( ! $denied_earlier && ! self::is_considered_inactive( $user->ID ) ) {
 			return;
@@ -1347,10 +1364,9 @@ class Inactive_Users {
 	}
 
 	public static function register_release_date() {
-		if ( ! wp_doing_ajax() && ! get_option( self::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY ) ) {
+		if ( ( self::is_block_action_enabled() || ! wp_doing_ajax() ) && ! get_option( self::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY ) ) {
 			$time = time();
-			// Right after the first admin_init, set the release date timestamp
-			// to be used as a fallback for users that never logged in before.
+			// Users without activity metadata get a grace period starting at the release date.
 			add_option( self::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY, $time, '', false );
 
 			Logger::info(

@@ -142,6 +142,36 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$this->assertTrue( $ignore_until > time() );
 	}
 
+	public function test_block_mode_initializes_grace_period_for_existing_administrator() {
+		delete_option( Inactive_Users::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+
+		Inactive_Users::init();
+
+		$this->assertNotFalse( get_option( Inactive_Users::LAST_SEEN_RELEASE_DATE_TIMESTAMP_OPTION_KEY ) );
+		$this->assertFalse( Inactive_Users::is_considered_inactive( $this->user_id ) );
+	}
+
+	public function test_cron_can_switch_to_inactive_administrator_for_background_work() {
+		wp_set_current_user( 0 );
+		update_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
+		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
+		$this->assertTrue( Inactive_Users::is_considered_inactive( $this->user_id ) );
+
+		add_filter( 'wp_doing_cron', '__return_true' );
+
+		try {
+			wp_set_current_user( $this->user_id );
+
+			$this->assertSame( $this->user_id, get_current_user_id() );
+			$this->assertTrue( current_user_can( 'manage_options' ) );
+		} finally {
+			remove_filter( 'wp_doing_cron', '__return_true' );
+			wp_set_current_user( 0 );
+		}
+	}
+
 	/**
 	 * Test authentication blocking for inactive users
 	 */
@@ -1824,7 +1854,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		delete_user_meta( $this->user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
 
 		// phpcs:disable WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE -- Set and restore the request cookie fixture.
-		global $current_user, $wp_filter;
+		global $current_user;
 		$previous_user    = $current_user;
 		$previous_cookies = $_COOKIE;
 		$previous_server  = $_SERVER;
@@ -1832,6 +1862,7 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		$sessions         = WP_Session_Tokens::get_instance( $this->user_id );
 		$token            = $sessions->create( $expiration );
 		$logins           = [];
+		$login_failures   = did_action( 'wp_login_failed' );
 
 		$record_login = static function ( $user_login ) use ( &$logins ) {
 			$logins[] = $user_login;
@@ -1839,20 +1870,11 @@ class InactiveUsersTest extends WP_UnitTestCase {
 
 		add_action( 'wp_login', $record_login );
 
-		// The refusal is reported to wp_login_failed() with the empty username the request posted. The VIP
-		// login limiter keys its counters by that username and, depending on the mu-plugins revision, hands
-		// an empty cache key to the object cache, which reports it as incorrect usage. The limiter takes no
-		// part in the cookie fallback; its callbacks are set aside for the sign-on so that the test holds
-		// against every mu-plugins revision.
-		$login_failed_callbacks = isset( $wp_filter['wp_login_failed'] ) ? clone $wp_filter['wp_login_failed'] : null;
-
 		try {
 			$_SERVER['HTTPS'] = 'off';
 			// WordPress defines the cookie name at runtime; constant() keeps static analysis from looking for it.
 			$_COOKIE      = [ constant( 'AUTH_COOKIE' ) => wp_generate_auth_cookie( $this->user_id, $expiration, 'auth', $token ) ];
 			$current_user = null;
-
-			remove_all_actions( 'wp_login_failed' );
 
 			// The credentials of a wp-login.php request that posted nothing, as wp_signon() receives them.
 			$signon = wp_signon(
@@ -1864,16 +1886,11 @@ class InactiveUsersTest extends WP_UnitTestCase {
 			);
 
 			$this->assertWPError( $signon, 'The valid cookie signed the inactive account on.' );
-			$this->assertSame( 'inactive_account', $signon->get_error_code() );
+			$this->assertStringContainsString( 'Your account has been flagged as inactive.', $signon->get_error_message() );
 			$this->assertCount( 1, $sessions->get_all(), 'Signing on issued the inactive account a new session.' );
 			$this->assertSame( [], $logins, 'Signing on fired wp_login for the inactive account.' );
+			$this->assertSame( $login_failures, did_action( 'wp_login_failed' ), 'Cookie fallback reached the login limiter.' );
 		} finally {
-			if ( null === $login_failed_callbacks ) {
-				unset( $wp_filter['wp_login_failed'] );
-			} else {
-				$wp_filter['wp_login_failed'] = $login_failed_callbacks;
-			}
-
 			remove_action( 'wp_login', $record_login );
 			$current_user = $previous_user;
 			$_COOKIE      = $previous_cookies;
@@ -2243,8 +2260,9 @@ class InactiveUsersTest extends WP_UnitTestCase {
 		update_user_meta( $user_id, Inactive_Users::LAST_SEEN_META_KEY, strtotime( '-100 days' ) );
 		delete_user_meta( $user_id, Inactive_Users::LAST_SEEN_IGNORE_INACTIVITY_CHECK_UNTIL_META_KEY );
 
-		// Stands for the password WordPress verified: authenticate receives the account it resolved.
-		$refusal = apply_filters( 'authenticate', get_userdata( $user_id ), '', '' );
+		// Model the account already resolved by WordPress during a password login.
+		$user    = get_userdata( $user_id );
+		$refusal = apply_filters( 'authenticate', $user, $user->user_login, 'test-password' );
 
 		$this->assertInstanceOf( 'WP_Error', $refusal, 'The inactive account was not refused when it logged in.' );
 		$this->assertSame( 'inactive_account', $refusal->get_error_code() );
